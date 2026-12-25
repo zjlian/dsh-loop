@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Loop 循环命令",
+    "description": "在当前会话中添加 /loop 斜杠命令，用于重复执行提示词：/loop 5m <提示词> 固定间隔，/loop <提示词> 自调节奏（有未完成的可执行工作时用 30–180 秒快速续调，只有阻塞或空闲才用更长等待），/loop list 或 /loop show 查看，/loop pause 或 /loop resume 暂停与恢复，/loop stop <id|all> 停止。不带提示词时读取 .dsh/loop.md、.claude/loop.md，否则使用内置维护提示词。"
+  }
+}

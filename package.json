@@ -1,0 +1,47 @@
+{
+  "name": "dsh-loop",
+  "version": "0.1.1",
+  "description": "Claude-Code-style /loop for DeepSeek Harness: fixed-interval and self-paced recurring prompts in the current session.",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "src",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zjlian/dsh-loop.git"
+  },
+  "homepage": "https://github.com/zjlian/dsh-loop#readme",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "loop",
+    "schedule",
+    "plugin"
+  ]
+}

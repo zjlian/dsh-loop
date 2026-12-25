@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Loop command",
+    "description": "Adds the /loop slash command for recurring prompts in the current session. Use /loop 5m <prompt> for a fixed interval, /loop <prompt> for a self-paced loop that continues with 30–180s wakeups while actionable work remains and uses longer waits only when blocked or idle, /loop list or /loop show to inspect loops, /loop pause or /loop resume to manage them, and /loop stop <id|all> to cancel. Bare /loop uses .dsh/loop.md, .claude/loop.md, or a built-in maintenance prompt."
+  }
+}
