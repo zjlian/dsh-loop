@@ -1,66 +1,97 @@
 # dsh-loop
 
-为 DeepSeek Harness（DSH）提供类 Claude Code 的 `/loop` 命令：在当前会话里按固定间隔或自调节奏重复执行提示词，并用 `/loop list`、`/loop stop` 管理循环。
+为 DeepSeek Harness（DSH）提供与 Claude Code 对齐的 `/loop`：支持固定 cron 间隔、由模型自主选下一次延迟的动态循环、默认自主巡检、`.claude/loop.md`，以及 `ScheduleWakeup` 工具和 30 天过期。
+
+当前对齐基准：Claude Code `2.1.358` 的 `/loop` 语义、`ScheduleWakeup` 契约和内置提示词。
 
 ## 功能
 
-- 固定间隔：`/loop 5m check the deploy`、`/loop check every 2 hours`
-- 自调节奏：`/loop check the deploy`，未完成的可执行工作用 `working` 30–180 秒快速续调；只有外部阻塞或真正空闲才允许更长间隔
-- 默认提示词：`/loop`、`/loop 15m` 使用 `loop.md` 或内置维护提示词
-- 管理：`/loop list`、`/loop show <id>`、`/loop pause <id>`、`/loop resume <id>`、`/loop stop [id|all]`、`/loop help`
-- 基于 DSH 原生 `schedule` 服务持久化任务；固定间隔循环跨 Host 重启保留
+- **固定间隔**：`/loop 5m <prompt>`、`/loop <prompt> every 2 hours`。创建本地时区 cron 任务后立刻执行第一次，后续按 cron 触发
+- **动态自调节奏**：`/loop <prompt>` 或不带参数。先立刻执行一次；模型认为还要继续时调用 `ScheduleWakeup`，自己选 `60–3600` 秒的延迟并说明原因
+- **默认任务**：不带 prompt 时，先读项目 `.claude/loop.md`，再读 `~/.claude/loop.md`（25,000 字节），否则跑内置自主巡检（Claude 的 "Autonomous loop check"）
+- **动态提示词**：固定间隔、动态模式、自主默认、`loop.md`、`ScheduleWakeup` 工具描述都按 Claude Code 对应提示词移植
+- **工具协议**：`ScheduleWakeup({ delaySeconds, reason, prompt, noop, stop })`，没有自定义 `state`，没有 `schedule_id`
+- **30 天过期**：固定循环和动态续约任务从创建起 30 天后自动删除；动态续约复用同一条任务，不会重置 30 天
+- **DSH 管理扩展**：`/loop` 本身严格按 Claude 解析，不占用 `list`、`stop` 等词；管理放在独立的 `/loops` 命令
+- **旧任务迁移**：加载插件时自动把旧版 `[DSH LOOP · SELF-PACED]` 任务改成新的动态提示词和 `ScheduleWakeup` 协议，保留原来的下一次触发时间与延迟
 
-## 用法
+## `/loop` 用法
 
 | 输入 | 行为 |
 |---|---|
-| `/loop 5m check the deploy` | 每 5 分钟在当前会话执行提示词 |
-| `/loop 30s check` | 秒级间隔向上取整到 1 分钟 |
-| `/loop 7m check` | 精确按 7 分钟执行（DSH 不强制取整到 cron 步长） |
-| `/loop check every 2 hours` | 尾部 `every` 从句 |
-| `/loop every 2 hours check` | 开头 `every` 从句 |
-| `/loop check the deploy` | 自调节奏：第一次约 1 秒后执行；未完成的可执行工作用 30–180 秒快速续调 |
-| `/loop 15m` | 固定 15 分钟，使用默认维护提示词 |
-| `/loop` | 自调节奏，使用默认维护提示词 |
-| `/loop list` | 列出当前会话的活跃和暂停循环 |
-| `/loop show <id>` | 查看循环的完整 ID、状态、模式、下一次时间和提示词 |
-| `/loop pause <id>` | 暂停循环但保留任务 |
-| `/loop resume <id>` | 恢复已暂停的循环 |
-| `/loop stop <id>` | 停止指定循环；`<id>` 可填列表中的 8 位短 ID 或完整 `schedule-...` ID |
-| `/loop stop` | 仅当当前会话只有一个活跃循环时停止它 |
-| `/loop stop all` | 停止当前会话的所有循环任务 |
-| `/loop help` | 显示帮助 |
+| `/loop 5m check the deploy` | cron `*/5 * * * *`，确认后立刻跑一次 `check the deploy` |
+| `/loop check the deploy every 2 hours` | 尾部 `every` 时间从句，cron `0 */2 * * *` |
+| `/loop 30s check` | 秒向上取整到 1 分钟 |
+| `/loop 7m check` | 7 不能整除 60，取最近干净步长 6 分钟并告知 |
+| `/loop 90m check` | 90m 不能由小时步长表达，取最近 2 小时并告知 |
+| `/loop check the deploy` | 动态模式；立刻跑，然后由模型调用 `ScheduleWakeup` 决定下一跳 |
+| `/loop` | 动态模式；默认 `loop.md` 或自主巡检 |
+| `/loop 15m` | 固定 cron，每 15 分钟；默认 `loop.md` 或自主巡检 |
+| `/loop list`、`/loop stop` 等 | 与 Claude 一样会被当作 **prompt**，不会当作管理子命令 |
 
-间隔单位支持 `s`、`m`、`h`、`d`，可写组合如 `1h30m`。最小 1 分钟，最大 30 天。秒数会向上取整到分钟；`m`/`h`/`d` 的整数间隔按精确秒数保存。
+间隔仅支持首 token 的 `\d+[smhd]`，或结尾 `every <N><unit>` / `every <N> <unit-word>`。不再支持旧的 `1h30m`、开头 `every 2 hours ...` 等 Claude 不支持的写法。最小 1 分钟，最大 30 天。
 
-## 自调节奏
+固定模式的 cron 只允许干净的分钟/小时步长，因此会像 Claude Code 一样把不能整除的间隔取最近可用值，并在结果里给出 `Rounded interval`。固定模式第一轮用 `schedule.run` 立刻投递，且不移动下一次 cron 时间。
 
-`/loop <prompt>` 不会固定间隔。它会立即开始第一次迭代，并在调度消息中告诉模型：
+## 动态模式与 `ScheduleWakeup`
 
-- 未完成且还有可执行下一步：不要结束回合，继续干；如果回合必须结束，调用 `loop_wakeup({ schedule_id, state: "working", delay_seconds, reason })`，`delay_seconds` 为 **30–180 秒**（建议 30–60）
-- 外部阻塞、当前无法推进：`state: "waiting"`，`delay_seconds` 181–1800 秒，必须在 `reason` 写明具体阻塞（构建、设备、CI、用户回复等）
-- 确实没有可执行工作、但还需要继续监控：`state: "idle"`，`delay_seconds` 1801–3600 秒，必须在 `reason` 解释原因
-- 循环目标完成或继续无意义：`loop_wakeup({ schedule_id, stop: true })`，不要用长延迟代替结束
-- 模型不调用 `loop_wakeup`：本次迭代后循环自动结束
+`/loop <prompt>` 会把 Claude 的 dynamic-mode 提示词通过一次普通 follow-up 立刻送入当前会话。系统不预建任务：只有模型在回合末尾调用 `ScheduleWakeup`，才会创建/更新一条 `after` 一次性任务；模型不调用就自然结束，与 Claude Code 2.1.319+ 一致。
 
-模型在最终回复中说明状态、延迟和原因。`loop_wakeup` 会校验状态与延迟范围，拒绝固定间隔循环、其他会话、缺少状态、非法的等待原因和越界延迟。这样“事情没做完却排 30 分钟/1 小时”的路径会被工具直接挡住。
+`ScheduleWakeup` 参数与 Claude Code 相同：
 
-启动时会自动迁移旧版自调节奏任务：将旧提示词替换为新规则；若旧任务仍在等待且距下次触发超过 30 秒，会缩短为 30 秒后快速继续。
+```json
+{
+  "delaySeconds": 1200,
+  "reason": "quiet branch; check CI again in 20 minutes",
+  "prompt": "/loop check the deploy",
+  "noop": true
+}
+```
 
-## 默认提示词与 loop.md
+- `delaySeconds` 必填，运行时夹到 `[60, 3600]`，返回 `scheduledFor`、`clampedDelaySeconds`、`wasClamped`
+- `reason` 必填，简短说明为什么选这个延迟
+- `prompt` 必填：具体任务回传原始 `/loop ...`；自主默认/`loop.md` 模式传 `<<autonomous-loop-dynamic>>`
+- `noop` 必填：`true` 表示这一跳没有变化，`false` 表示有值得保留的进展
+- `stop: true` 会忽略其他字段，只取消动态 wakeup；**不会取消固定 cron 循环**
 
-未提供提示词时，按以下顺序查找第一个非空的 `loop.md`：
+动态提示词要求模型：有明确后续就调用 `ScheduleWakeup`，空闲时默认 1200–1800 秒，活跃等待可用更短延迟；任务完成/无法推进/用户要求时 `stop: true`。这正是“PR 安静一个晚上”场景下应继续以长间隔巡检、而不是把“本轮没有新 PR”当成完成的行为。是否停止仍由模型决定，工具不强制把动态循环变成永久守护。
 
-1. `<会话工作目录>/.dsh/loop.md`
-2. `<会话工作目录>/.claude/loop.md`
-3. `$DSH_HOME/loop.md`
-4. `~/.dsh/loop.md`
-5. `~/.claude/loop.md`
-6. 内置维护提示词
+## 默认提示词与 `loop.md`
 
-每个文件最多读取 25,000 字节（按 UTF-8 字节截断）。内置维护提示词会继续未完成工作、检查分支/PR 的 CI 与评审、做一次聚焦清理，并在无事可做时简短说明。
+未提供 prompt 时，按 Claude Code 顺序查找第一个非空文件：
 
-注意：当前实现会在**创建循环时**读取 `loop.md`。修改默认提示词后，请重新创建循环以生效。
+1. `<会话工作目录>/.claude/loop.md`
+2. `~/.claude/loop.md`
+3. 内置 `Autonomous loop check`
+
+每个文件最多读取 25,000 字节。`AGENTS.md`/`CLAUDE.md` 不会被当作 loop 默认提示词。
+
+`loop.md` 只在没有命令行 prompt 时使用：
+
+- 固定循环第一次发送当前内容；后续每一跳用 tick 提示要求重新读取当前 `loop.md`，因此编辑下一轮生效
+- 动态循环的初始轮发送当前内容；后续每个动态 tick 都要求模型执行前重新读取当前 `loop.md`，循环中途新建或编辑会在下一跳生效
+- 命令行显式给了 prompt 时完全忽略 `loop.md`
+
+## DSH 管理扩展 `/loops`
+
+Claude Code 没有 `/loop list/stop` 子命令，所以本插件把它们放在单独的 `/loops`：
+
+```text
+/loops list
+/loops show <id>
+/loops pause <id>
+/loops resume <id>
+/loops stop <id>
+/loops stop all
+/loops stop            # 仅当只有一个 active 循环时
+/loops help
+```
+
+`<id>` 可用列表中的 8 位短 ID，也可用完整 `schedule-...` ID。管理命令删除的是未来调度；已经进入队列或正在执行的那一轮可能继续完成。
+
+## 30 天过期
+
+插件加载时、以及每次创建/更新循环后会重算最近过期时间；到期任务用 `schedule.edit(action: "delete")` 删除。DSH `schedule` 本身没有过期字段，这个生命周期由插件维护；Host 进程需在运行才能执行清理。
 
 ## 安装
 
@@ -71,18 +102,21 @@ git clone https://github.com/zjlian/dsh-loop.git
 plugin_manager install_bundle target="<absolute path to dsh-loop>"
 ```
 
-插件需要 DSH `0.3.0-rc.4` 左右的 Host，并依赖已启用的 `commands`、`schedule`、`tools` 服务（当前桌面 profile 默认具备）。安装后新的会话即可在输入框使用 `/loop`。
+依赖已启用的 `commands`、`schedule`、`tools` 服务。安装或更新后调用 `set_plugin` 重载即可生效。
 
-## 限制与说明
+## 与 Claude Code 的边界
 
-- 固定间隔循环不会像 Claude Code 一样在 30 天后自动过期；它会保留到用户停止或归档/删除会话任务。
-- 已结束（`ended`）的动态循环不能恢复；需要重新创建。
-- 自调节奏循环依赖模型调用 `loop_wakeup`；模型未调用时按设计结束，不会自动补跑。
-- `working` 状态要求延迟不超过 180 秒；长时间延迟必须显式声明 `waiting`（有具体外部阻塞）或 `idle`（无事可干但继续监控），且必须给出原因。
-- `/loop stop` 删除的是未来调度；已进入会话队列或正在执行的那一次迭代可能继续完成。
-- DSH 的调度任务由 Host 的 `schedule` 服务执行；Host 未运行时不会触发，重启后的补发规则遵循 `schedule` 服务本身。
-- `loop.md` 内容在创建循环时快照，不是每次迭代实时读取。
-- 斜杠命令本身不会进入模型上下文；固定/自调节奏的调度消息和 `loop_wakeup` 工具调用会进入会话记录。
+这是 DSH 上的可运行移植，不是把 Claude Code 私有运行时打包进来。以下 Claude Code 能力在 DSH 当前没有一一对应工具，因此提示词按 DSH 可用能力做了最小改写：
+
+- **Monitor / TaskList / TaskStop**：事件驱动 monitor 和任务表管理没有接入；动态循环仍通过 `ScheduleWakeup` 的延迟续约。提示词不再要求调用不存在的 Monitor。
+- **PushNotification**：停止时只写普通可见结果，不推送通知。
+- **Cloud scheduled task (`/schedule`) / AskUserQuestion 云任务引导**：DSH 没有 Anthropic 云 routine；长间隔或“每天”措辞不会弹云任务选择，只会按本地 DSH 调度处理。
+- **Skill 工具名**：DSH 的对应工具是小写 `skill`，但提示词保留 Claude 的 “Skill tool” 概念描述。
+- **`ScheduleWakeup` 工具描述里的缓存说明**：保留 Claude Code 默认 5 分钟 TTL 的延迟建议；DSH 底层模型缓存策略不必与 Anthropic 相同，延迟档位仍按 Claude 语义执行。
+- **`noop` 的终端折叠**：`noop` 必填且已进入协议，DSH 当前聊天视图没有 Claude Code 的连续 noop tick 折叠渲染；静默巡检的消息仍可能各自可见。
+- **固定 cron 的 jitter/精确触发**：由 DSH `schedule` 服务负责，和 Claude Code 的内部调度器不会逐毫秒一致。
+
+除上述 DSH 能力缺口外，CLI 输入、模式选择、立即执行、续约工具、默认提示词和过期语义均按 Claude Code 对齐。
 
 ## 开发与测试
 
@@ -91,7 +125,7 @@ cd C:\ws\ebc-camera\repo\dsh-loop-plugin
 node --test test/*.test.js
 ```
 
-测试覆盖命令解析、默认提示词读取、任务创建/列表/暂停/恢复/停止，以及 `loop_wakeup` 的续调与拒绝分支。
+测试覆盖 Claude 解析与 cron 取整、`loop.md` 查找与截断、固定立即执行/tick 提示、动态初始提示、`ScheduleWakeup` 创建/复用/夹取/停止/校验、`/loops` 管理、旧任务迁移和 30 天过期。
 
 ## License
 

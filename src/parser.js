@@ -1,28 +1,21 @@
+import { AUTONOMOUS_DYNAMIC_SENTINEL, AUTONOMOUS_LOOP_CHECK } from './prompts.js';
+
+export { AUTONOMOUS_DYNAMIC_SENTINEL };
+
 export const TITLE_PREFIX = 'Loop · ';
-export const SELF_PACED_MARKER = '[DSH LOOP · SELF-PACED]';
-export const SELF_PACED_POLICY_VERSION = 'dsh-loop-policy-v2';
+export const LEGACY_SELF_PACED_MARKER = '[DSH LOOP · SELF-PACED]';
+export const SELF_PACED_MARKER = LEGACY_SELF_PACED_MARKER;
+export const CLAUDE_CODE_PARITY_VERSION = '2.1.358';
 
+export const MIN_LOOP_INTERVAL_SECONDS = 60;
 export const MAX_INTERVAL_SECONDS = 30 * 24 * 60 * 60;
-export const WORKING_DELAY_MIN_SECONDS = 30;
-export const WORKING_DELAY_MAX_SECONDS = 180;
-export const WAITING_DELAY_MIN_SECONDS = 181;
-export const WAITING_DELAY_MAX_SECONDS = 1800;
-export const IDLE_DELAY_MIN_SECONDS = 1801;
-export const IDLE_DELAY_MAX_SECONDS = 3600;
-export const SELF_PACED_DELAY_RANGES = Object.freeze({
-  working: { min: WORKING_DELAY_MIN_SECONDS, max: WORKING_DELAY_MAX_SECONDS },
-  waiting: { min: WAITING_DELAY_MIN_SECONDS, max: WAITING_DELAY_MAX_SECONDS },
-  idle: { min: IDLE_DELAY_MIN_SECONDS, max: IDLE_DELAY_MAX_SECONDS },
-});
-export const INITIAL_SELF_PACED_DELAY_SECONDS = 1;
-
-export const BUILT_IN_MAINTENANCE_PROMPT = [
-  'Continue any unfinished work from the conversation.',
-  'If there is an active branch or pull request, check CI, review comments, and merge conflicts, and address any actionable failures.',
-  'If nothing else is pending, do a focused cleanup pass for bugs or unnecessary complexity in the work just completed.',
-  'Keep changes minimal, verify what you change, and report what changed and what remains.',
-  'If there is nothing useful to do, say so briefly.',
-].join(' ');
+export const MAX_LOOP_AGE_DAYS = 30;
+export const MAX_LOOP_AGE_MS = MAX_LOOP_AGE_DAYS * 24 * 60 * 60 * 1000;
+export const MAX_LOOP_TASKS_PER_SESSION = 50;
+export const SELF_PACED_DELAY_MIN_SECONDS = 60;
+export const SELF_PACED_DELAY_MAX_SECONDS = 3600;
+export const MAX_TIMER_MS = 2_147_483_647;
+export const BUILT_IN_MAINTENANCE_PROMPT = AUTONOMOUS_LOOP_CHECK;
 
 export class LoopInputError extends Error {
   constructor(message) {
@@ -59,134 +52,157 @@ const WORD_UNITS = {
   days: 'd',
 };
 
-function parseCompactDuration(text) {
-  const re = /(\d+)\s*([smhd])/gi;
-  let consumed = 0;
-  let total = 0;
-  let match;
-  while ((match = re.exec(text)) !== null) {
-    if (match.index !== consumed) return null;
-    consumed = re.lastIndex;
-    total += Number(match[1]) * UNIT_SECONDS[match[2].toLowerCase()];
-    if (!Number.isSafeInteger(total)) return null;
-  }
-  if (consumed === 0 || consumed !== text.length) return null;
-  return total;
+// Cron can only express minute steps that divide 60 and hour steps that divide 24.
+// Claude rounds intervals that do not map cleanly to the nearest usable cadence and
+// tells the user what it picked.
+const CLEAN_MINUTES = Object.freeze([1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60]);
+const CLEAN_HOURS = Object.freeze([1, 2, 3, 4, 6, 8, 12, 24]);
+
+function unitFromWord(word) {
+  return WORD_UNITS[String(word).toLowerCase()] ?? null;
 }
 
-function parseWordDuration(text) {
-  const match = /^(\d+)\s*([a-z]+)$/i.exec(text.trim());
-  if (match === null) return null;
-  const unit = WORD_UNITS[match[2].toLowerCase()];
-  if (unit === undefined) return null;
-  const total = Number(match[1]) * UNIT_SECONDS[unit];
-  return Number.isSafeInteger(total) ? total : null;
+function nearestClean(value, allowed) {
+  let best = allowed[0];
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const candidate of allowed) {
+    const distance = Math.abs(candidate - value);
+    if (distance < bestDistance || (distance === bestDistance && candidate > best)) {
+      best = candidate;
+      bestDistance = distance;
+    }
+  }
+  return best;
 }
 
-function matchDurationAtStart(text) {
-  const compact = /^(\d+(?:[smhd]\d+)*[smhd])(?=\s|$)/i.exec(text);
-  if (compact !== null) {
-    const seconds = parseCompactDuration(compact[1]);
-    if (seconds !== null) return { seconds, length: compact[0].length };
+function daysResult(days) {
+  const normalizedDays = Math.max(1, Math.round(days));
+  if (normalizedDays > MAX_LOOP_AGE_DAYS) {
+    throw new LoopInputError(`Interval is too long; the maximum is ${MAX_LOOP_AGE_DAYS} days.`);
   }
-  const words = /^(\d+\s*[a-z]+)(?=\s|$|[,;:])/i.exec(text);
-  if (words !== null) {
-    const seconds = parseWordDuration(words[1]);
-    if (seconds !== null) return { seconds, length: words[0].length };
-  }
-  return null;
+  return {
+    amount: normalizedDays,
+    unit: 'd',
+    intervalSeconds: normalizedDays * UNIT_SECONDS.d,
+    cronExpression: normalizedDays === 1 ? '0 0 * * *' : `0 0 */${normalizedDays} * *`,
+    humanCadence: normalizedDays === 1 ? 'every day at midnight' : `every ${normalizedDays} days at midnight`,
+  };
 }
 
-function normalizeInterval(rawSeconds) {
-  if (!Number.isSafeInteger(rawSeconds) || rawSeconds <= 0) {
+function hoursResult(hours) {
+  if (!(hours > 0)) throw new LoopInputError('Interval must be at least 1 minute.');
+  if (hours >= 24) return daysResult(hours / 24);
+  const normalizedHours = nearestClean(hours, CLEAN_HOURS);
+  if (normalizedHours === 24) return daysResult(1);
+  return {
+    amount: normalizedHours,
+    unit: 'h',
+    intervalSeconds: normalizedHours * UNIT_SECONDS.h,
+    cronExpression: `0 */${normalizedHours} * * *`,
+    humanCadence: `every ${normalizedHours}h`,
+  };
+}
+
+function minutesResult(minutes) {
+  if (!(minutes > 0)) throw new LoopInputError('Interval must be at least 1 minute.');
+  if (minutes >= 60) return hoursResult(minutes / 60);
+  const normalizedMinutes = nearestClean(minutes, CLEAN_MINUTES);
+  if (normalizedMinutes === 60) return hoursResult(1);
+  return {
+    amount: normalizedMinutes,
+    unit: 'm',
+    intervalSeconds: normalizedMinutes * UNIT_SECONDS.m,
+    cronExpression: `*/${normalizedMinutes} * * * *`,
+    humanCadence: `every ${normalizedMinutes}m`,
+  };
+}
+
+export function intervalToCron(amount, unit) {
+  if (!Number.isSafeInteger(amount) || amount <= 0 || UNIT_SECONDS[unit] === undefined) {
     throw new LoopInputError('Interval must be a positive whole number of seconds, minutes, hours, or days.');
   }
-  let seconds = rawSeconds;
-  if (seconds < 60) seconds = 60;
-  if (seconds % 60 !== 0) seconds = Math.ceil(seconds / 60) * 60;
-  if (seconds > MAX_INTERVAL_SECONDS) {
+  const requestedSeconds = amount * UNIT_SECONDS[unit];
+  if (!Number.isSafeInteger(requestedSeconds) || requestedSeconds <= 0) {
+    throw new LoopInputError('Interval is too large.');
+  }
+  if (requestedSeconds > MAX_INTERVAL_SECONDS) {
     throw new LoopInputError(`Interval is too long; the maximum is ${MAX_INTERVAL_SECONDS / (24 * 60 * 60)} days.`);
   }
-  return seconds;
+
+  let result;
+  if (unit === 's') result = minutesResult(Math.ceil(amount / 60));
+  else if (unit === 'm') result = minutesResult(amount);
+  else if (unit === 'h') result = hoursResult(amount);
+  else result = daysResult(amount);
+
+  return {
+    ...result,
+    requestedSeconds,
+    rounded: result.intervalSeconds !== requestedSeconds,
+  };
 }
 
 function parseTrailingEvery(input) {
-  const match = /(?:^|\s)every\s+([^\s].*?)\s*$/i.exec(input);
+  const match = /(?:^|\s)every\s+(\d+)\s*([a-z]+)\s*$/i.exec(input);
   if (match === null) return null;
-  const durationText = match[1].trim();
-  const seconds = parseCompactDuration(durationText) ?? parseWordDuration(durationText);
-  if (seconds === null) return null;
-  const prompt = input.slice(0, match.index).trim();
-  return { seconds, prompt };
-}
-
-function parseIntervalAndPrompt(input) {
-  let leading = null;
-  let remainder = input;
-  const everyPrefix = /^every\s+([\s\S]+)$/i.exec(input);
-  if (everyPrefix !== null) {
-    const duration = matchDurationAtStart(everyPrefix[1]);
-    if (duration !== null) {
-      leading = duration;
-      remainder = everyPrefix[1].slice(duration.length).trim();
-    }
-  } else {
-    const duration = matchDurationAtStart(input);
-    if (duration !== null) {
-      leading = duration;
-      remainder = input.slice(duration.length).trim();
-    }
-  }
-
-  if (leading !== null) {
-    const trailing = parseTrailingEvery(remainder);
-    if (trailing !== null) {
-      throw new LoopInputError('Specify the interval only once, either before the prompt or as a trailing "every ..." clause.');
-    }
-    return { mode: 'fixed', requestedSeconds: leading.seconds, intervalSeconds: normalizeInterval(leading.seconds), prompt: remainder };
-  }
-
-  const trailing = parseTrailingEvery(input);
-  if (trailing !== null) {
-    return {
-      mode: 'fixed',
-      requestedSeconds: trailing.seconds,
-      intervalSeconds: normalizeInterval(trailing.seconds),
-      prompt: trailing.prompt,
-    };
-  }
-
-  return { mode: 'dynamic', prompt: input };
+  const unit = unitFromWord(match[2]);
+  if (unit === null) return null;
+  return {
+    amount: Number(match[1]),
+    unit,
+    prompt: input.slice(0, match.index).trim(),
+  };
 }
 
 export function parseLoopInput(rawInput) {
   const input = String(rawInput ?? '').trim();
-  if (input.length === 0) {
-    return { kind: 'create', mode: 'dynamic', prompt: '' };
+  const originalInput = input;
+
+  // Rule 1: leading token such as 5m, 2h, 30s, 1d. The token must be the whole
+  // first whitespace-delimited token so "5minutes" is not mistaken for an interval.
+  const leading = /^(\d+)([smhd])(?=\s|$)/i.exec(input);
+  if (leading !== null) {
+    const prompt = input.slice(leading[0].length).trim();
+    return {
+      kind: 'create',
+      mode: 'fixed',
+      prompt,
+      originalInput,
+      ...intervalToCron(Number(leading[1]), leading[2].toLowerCase()),
+    };
   }
 
+  // Rule 2: trailing "every <N><unit>" or "every <N> <unit-word>" clause.
+  // Only a time expression counts, so "check every PR" stays a dynamic prompt.
+  const trailing = parseTrailingEvery(input);
+  if (trailing !== null) {
+    return {
+      kind: 'create',
+      mode: 'fixed',
+      prompt: trailing.prompt,
+      originalInput,
+      ...intervalToCron(trailing.amount, trailing.unit),
+    };
+  }
+
+  // Rule 3: no interval -> self-paced dynamic mode.
+  return { kind: 'create', mode: 'dynamic', prompt: input, originalInput };
+}
+
+export function parseLoopControl(rawInput) {
+  const input = String(rawInput ?? '').trim();
   const lower = input.toLowerCase();
-  if (lower === 'help' || lower === '--help' || lower === '-h' || lower === '?') {
+  if (lower.length === 0 || lower === 'help' || lower === '--help' || lower === '-h' || lower === '?') {
     return { kind: 'help' };
   }
-  if (lower === 'list' || lower === 'status' || lower === 'ls') {
-    return { kind: 'list' };
-  }
-  if (lower === 'stop' || lower === 'cancel') {
-    return { kind: 'stop' };
-  }
+  if (lower === 'list' || lower === 'status' || lower === 'ls') return { kind: 'list' };
+  if (lower === 'stop' || lower === 'cancel') return { kind: 'stop' };
   const stop = /^(?:stop|cancel)\s+(\S+)$/i.exec(input);
-  if (stop !== null) {
-    return { kind: 'stop', target: stop[1] };
-  }
-  if (lower === 'pause') {
-    throw new LoopInputError('Usage: /loop pause <id>. Use /loop list to find an id.');
-  }
-  if (lower === 'resume') {
-    throw new LoopInputError('Usage: /loop resume <id>. Use /loop list to find an id.');
-  }
+  if (stop !== null) return { kind: 'stop', target: stop[1] };
+  if (lower === 'pause') throw new LoopInputError('Usage: /loops pause <id>. Use /loops list to find an id.');
+  if (lower === 'resume') throw new LoopInputError('Usage: /loops resume <id>. Use /loops list to find an id.');
   if (lower === 'show' || lower === 'view') {
-    throw new LoopInputError('Usage: /loop show <id>. Use /loop list to find an id.');
+    throw new LoopInputError('Usage: /loops show <id>. Use /loops list to find an id.');
   }
   const pause = /^pause\s+(\S+)$/i.exec(input);
   if (pause !== null) return { kind: 'pause', target: pause[1] };
@@ -194,8 +210,7 @@ export function parseLoopInput(rawInput) {
   if (resume !== null) return { kind: 'resume', target: resume[1] };
   const show = /^(?:show|view)\s+(\S+)$/i.exec(input);
   if (show !== null) return { kind: 'show', target: show[1] };
-
-  return { kind: 'create', ...parseIntervalAndPrompt(input) };
+  throw new LoopInputError('Usage: /loops [list | show <id> | pause <id> | resume <id> | stop [id|all] | help]');
 }
 
 export function formatDuration(seconds) {
@@ -226,15 +241,30 @@ export function loopTitle(prompt) {
 }
 
 export function isLoopTask(task) {
-  return typeof task?.title === 'string' && task.title.startsWith(TITLE_PREFIX);
+  if (typeof task?.title === 'string' && task.title.startsWith(TITLE_PREFIX)) return true;
+  return String(task?.prompt ?? '').startsWith(LEGACY_SELF_PACED_MARKER);
+}
+
+export function isLegacySelfPacedTask(task) {
+  return String(task?.prompt ?? '').startsWith(LEGACY_SELF_PACED_MARKER);
+}
+
+export function isSelfPacedLoopTask(task) {
+  return isLoopTask(task) && task.kind === 'after';
 }
 
 export function extractUserPrompt(task) {
   const prompt = String(task?.prompt ?? '');
-  if (!prompt.startsWith(SELF_PACED_MARKER)) return prompt;
+  if (!prompt.startsWith(LEGACY_SELF_PACED_MARKER)) return prompt;
   const marker = '\nTask:\n';
   const index = prompt.indexOf(marker);
   return index === -1 ? prompt : prompt.slice(index + marker.length).trim();
+}
+
+export function loopTaskSummary(task) {
+  const title = typeof task?.title === 'string' ? task.title : '';
+  if (title.startsWith(TITLE_PREFIX)) return title.slice(TITLE_PREFIX.length);
+  return summarizeText(extractUserPrompt(task), 100);
 }
 
 export function shortLoopId(id) {
@@ -253,46 +283,46 @@ export function matchesLoopId(taskId, query) {
   return normalized.length >= 4 && uuid.startsWith(normalized);
 }
 
-export function renderSelfPacedPrompt(taskPrompt) {
-  return [
-    SELF_PACED_MARKER,
-    `Continuation policy: ${SELF_PACED_POLICY_VERSION}`,
-    'You are running one iteration of a self-paced loop.',
-    '',
-    'Continuation rules:',
-    '- Do not end the turn while the task still has an actionable next step. Keep working in this turn until the current concrete step is done or you are genuinely blocked.',
-    '- The user requires unfinished work to continue promptly. Do not use a long delay as a break or as a way to reduce workload.',
-    '- Only call `loop_wakeup` after you have finished the loop goal or cannot make further progress in this turn.',
-    '- If the loop goal is fully complete, or continuing would be pointless, call `loop_wakeup` with schedule_id and stop: true.',
-    '- If actionable work remains after this turn, you MUST use state="working" and delay_seconds from 30 through 180 (prefer 30–60). Never use waiting or idle just because one sub-task or one turn finished.',
-    '- Use state="waiting" (delay_seconds 181–1800) only when a concrete external blocker prevents progress now (for example a build, device, CI, or user response still running). Name the blocker in reason.',
-    '- Use state="idle" (delay_seconds 1801–3600) only when there is no actionable work left and the user wants continued periodic monitoring. Explain why in reason.',
-    '- To continue, call the `loop_wakeup` tool with schedule_id (the schedule_id_json value from this message), state, delay_seconds, and a short reason.',
-    '- If you do not call `loop_wakeup`, the loop ends after this iteration.',
-    '- In your final reply, state the chosen state, delay (or that the loop stopped), and the reason.',
-    '',
-    'Task:',
-    taskPrompt,
-  ].join('\n');
+export function clampWakeupDelay(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new LoopInputError('delaySeconds must be a finite number.');
+  }
+  const delaySeconds = Math.min(
+    SELF_PACED_DELAY_MAX_SECONDS,
+    Math.max(SELF_PACED_DELAY_MIN_SECONDS, Math.round(value)),
+  );
+  return {
+    delaySeconds,
+    wasClamped: value < SELF_PACED_DELAY_MIN_SECONDS || value > SELF_PACED_DELAY_MAX_SECONDS,
+  };
+}
+
+export function expiryOfLoop(task) {
+  const raw = task?.createdAt ?? task?.updatedAt;
+  if (typeof raw !== 'string') return null;
+  const createdAt = Date.parse(raw);
+  return Number.isFinite(createdAt) ? createdAt + MAX_LOOP_AGE_MS : null;
+}
+
+export function isExpiredLoop(task, now = Date.now()) {
+  const expiry = expiryOfLoop(task);
+  return expiry !== null && now >= expiry;
 }
 
 export const HELP_TEXT = [
-  '/loop — recurring prompts in this session',
+  '/loop — recurring or self-paced prompts in this session (Claude Code-compatible)',
   '',
   'Usage:',
   '  /loop [interval] <prompt>     Fixed interval, e.g. /loop 5m check the deploy',
-  '  /loop <prompt> every 2 hours  Interval clause at the end of the prompt',
-  '  /loop <prompt>                Self-paced: 30–180s wakeups while work remains',
-  '  /loop [interval]              Use the default maintenance prompt',
-  '  /loop                         Self-paced default maintenance loop',
-  '  /loop list                    List active and paused loops in this session',
-  '  /loop show <id>               Show one loop',
-  '  /loop pause <id>              Pause a loop without deleting it',
-  '  /loop resume <id>             Resume a paused loop',
-  '  /loop stop <id|all>           Stop one loop or all loops in this session',
-  '  /loop stop                    Stop the only active loop in this session',
-  '  /loop help                    Show this help',
+  '  /loop <prompt> every 2 hours  Interval clause at the end',
+  '  /loop <prompt>                Self-paced: the model chooses the next delay in 60–3600s',
+  '  /loop [interval]              Use loop.md or the built-in autonomous maintenance check',
+  '  /loop                         Self-paced autonomous or loop.md tasks',
   '',
-  'Intervals use s, m, h, or d. Seconds round up to one minute. Maximum interval: 30 days.',
-  'Default prompt order: .dsh/loop.md, .claude/loop.md, $DSH_HOME/loop.md, ~/.claude/loop.md, then the built-in maintenance prompt.',
+  'DSH extensions:',
+  '  /loops list | show <id> | pause <id> | resume <id> | stop [id|all] | help',
+  '',
+  'Units: s, m, h, d. Seconds round up to a minute; intervals that do not map to a clean cron cadence are rounded and reported.',
+  'Default prompt files: <cwd>/.claude/loop.md, then ~/.claude/loop.md (25,000 bytes max).',
+  'Loops expire after 30 days. Use /loops stop <id|all> to cancel sooner.',
 ].join('\n');

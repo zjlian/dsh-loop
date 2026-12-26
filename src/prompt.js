@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { BUILT_IN_MAINTENANCE_PROMPT } from './parser.js';
+import { AUTONOMOUS_LOOP_CHECK } from './prompts.js';
 
 export const MAX_LOOP_MD_BYTES = 25_000;
 
@@ -26,33 +26,13 @@ async function readLimited(file) {
 
 export async function resolveDefaultPrompt({
   cwd,
-  env = process.env,
   home = os.homedir(),
 } = {}) {
   const candidates = [];
   if (typeof cwd === 'string' && cwd.trim().length > 0) {
     candidates.push({
-      file: path.join(cwd, '.dsh', 'loop.md'),
-      source: '.dsh/loop.md',
-    });
-    candidates.push({
       file: path.join(cwd, '.claude', 'loop.md'),
       source: '.claude/loop.md',
-    });
-  }
-
-  const userDshHome = path.join(home, '.dsh');
-  const dshHome = typeof env.DSH_HOME === 'string' && env.DSH_HOME.trim().length > 0
-    ? env.DSH_HOME
-    : userDshHome;
-  candidates.push({
-    file: path.join(dshHome, 'loop.md'),
-    source: path.resolve(dshHome) === path.resolve(userDshHome) ? '~/.dsh/loop.md' : path.join(dshHome, 'loop.md'),
-  });
-  if (path.resolve(dshHome) !== path.resolve(userDshHome)) {
-    candidates.push({
-      file: path.join(userDshHome, 'loop.md'),
-      source: '~/.dsh/loop.md',
     });
   }
   candidates.push({
@@ -69,8 +49,8 @@ export async function resolveDefaultPrompt({
     if (text === undefined) continue;
     const trimmed = text.trim();
     if (trimmed.length === 0) continue;
-    return { text: trimmed, source: candidate.source };
+    return { text: trimmed, source: candidate.source, file: path.resolve(candidate.file) };
   }
 
-  return { text: BUILT_IN_MAINTENANCE_PROMPT, source: 'built-in maintenance prompt' };
+  return { text: AUTONOMOUS_LOOP_CHECK, source: 'built-in autonomous check', file: undefined };
 }

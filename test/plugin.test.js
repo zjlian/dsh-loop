@@ -6,12 +6,15 @@ import path from 'node:path';
 
 import { apply } from '../index.js';
 import {
-  SELF_PACED_MARKER,
-  SELF_PACED_POLICY_VERSION,
+  AUTONOMOUS_DYNAMIC_SENTINEL,
+  LEGACY_SELF_PACED_MARKER,
   TITLE_PREFIX,
 } from '../src/parser.js';
+import { AUTONOMOUS_LOOP_CHECK } from '../src/prompts.js';
 
-function makeAgent(id = 'session-1', cwd = undefined) {
+const settle = () => new Promise(resolve => setTimeout(resolve, 30));
+
+function makeAgent(id = 'session-1', cwd = undefined, actions = {}) {
   return {
     id,
     session: {
@@ -21,21 +24,31 @@ function makeAgent(id = 'session-1', cwd = undefined) {
         delegationDepth: 0,
       },
     },
+    async followup(message) {
+      actions.followups?.push(structuredClone(message));
+    },
   };
 }
 
-function createHarness() {
+function createHarness(seedTasks = []) {
   const tasks = new Map();
   const calls = [];
+  const followups = [];
+  const warnings = [];
+  const cleanups = [];
+  const commands = new Map();
+  const tools = new Map();
   let seq = 0;
 
   function scheduledAtFor(timing) {
+    if (timing.kind === 'cron') return new Date(Date.now() + 60_000).toISOString();
     const delaySeconds = timing.kind === 'every' ? timing.every_seconds : timing.after_seconds;
     return new Date(Date.now() + delaySeconds * 1000).toISOString();
   }
 
   function entryFrom(request, id) {
     const timing = request.timing;
+    const now = new Date().toISOString();
     const entry = {
       id,
       kind: timing.kind,
@@ -44,15 +57,35 @@ function createHarness() {
       target: request.target,
       status: 'active',
       scheduledAt: scheduledAtFor(timing),
+      createdAt: now,
+      updatedAt: now,
     };
     if (timing.kind === 'every') entry.everySeconds = timing.every_seconds;
-    else entry.afterSeconds = timing.after_seconds;
+    if (timing.kind === 'after') entry.afterSeconds = timing.after_seconds;
+    if (timing.kind === 'cron') {
+      entry.expression = timing.cron.expression;
+      entry.timeZone = timing.cron.time_zone;
+    }
     return entry;
+  }
+
+  for (const seed of seedTasks) {
+    const id = seed.id ?? `schedule-${String(seq).padStart(8, '0')}-0000-4000-8000-000000000000`;
+    seq += 1;
+    const now = new Date().toISOString();
+    tasks.set(id, {
+      createdAt: now,
+      updatedAt: now,
+      status: 'active',
+      target: { kind: 'session', sessionId: 'session-1' },
+      ...seed,
+      id,
+    });
   }
 
   const schedule = {
     async create(request, actorSessionId) {
-      calls.push({ op: 'create', request, actorSessionId });
+      calls.push({ op: 'create', request: structuredClone(request), actorSessionId });
       const id = `schedule-${String(seq).padStart(8, '0')}-0000-4000-8000-000000000000`;
       seq += 1;
       const entry = entryFrom(request, id);
@@ -66,8 +99,15 @@ function createHarness() {
       const task = tasks.get(id);
       return task === undefined ? { id, code: 'schedule_not_found' } : structuredClone(task);
     },
+    async run({ id }) {
+      calls.push({ op: 'run', id });
+      const task = tasks.get(id);
+      if (task === undefined) return { id, code: 'schedule_not_found' };
+      calls[calls.length - 1].prompt = task.prompt;
+      return structuredClone(task);
+    },
     async edit(request, actorSessionId) {
-      calls.push({ op: 'edit', request, actorSessionId });
+      calls.push({ op: 'edit', request: structuredClone(request), actorSessionId });
       const task = tasks.get(request.id);
       if (task === undefined) return { id: request.id, code: 'schedule_not_found' };
       if (request.action === 'delete') {
@@ -75,52 +115,79 @@ function createHarness() {
         return { id: request.id, deleted: true };
       }
       const patch = request.patch;
+      if (patch.title !== undefined) task.title = patch.title;
       if (patch.prompt !== undefined) task.prompt = patch.prompt;
+      if (patch.target !== undefined) task.target = patch.target;
       if (patch.timing !== undefined) {
         task.kind = patch.timing.kind;
-        if (task.kind === 'after') {
-          task.afterSeconds = patch.timing.after_seconds;
-          delete task.everySeconds;
-        } else if (task.kind === 'every') {
-          task.everySeconds = patch.timing.every_seconds;
-          delete task.afterSeconds;
+        delete task.everySeconds;
+        delete task.afterSeconds;
+        delete task.expression;
+        delete task.timeZone;
+        if (task.kind === 'after') task.afterSeconds = patch.timing.after_seconds;
+        else if (task.kind === 'every') task.everySeconds = patch.timing.every_seconds;
+        else if (task.kind === 'cron') {
+          task.expression = patch.timing.cron.expression;
+          task.timeZone = patch.timing.cron.time_zone;
         }
         task.scheduledAt = scheduledAtFor(patch.timing);
       }
-      if (patch.active === true) task.status = 'active';
+      if (patch.active === true) {
+        task.status = 'active';
+        if (task.kind === 'after' && patch.timing === undefined) {
+          task.scheduledAt = new Date(Date.now() + task.afterSeconds * 1000).toISOString();
+        }
+      }
       if (patch.active === false) task.status = 'paused';
+      task.updatedAt = new Date().toISOString();
       return structuredClone(task);
     },
   };
 
-  let commandDef;
-  let toolDef;
   const ctx = {
-    logger: { warn() {} },
+    logger: { warn(message) { warnings.push(message); } },
     schedule,
     effect(fn) {
       const cleanup = fn();
+      if (typeof cleanup === 'function') cleanups.push(cleanup);
       return cleanup;
     },
     commands: {
       register(definition) {
-        commandDef = definition;
-        return () => {};
+        commands.set(definition.name, definition);
+        return () => commands.delete(definition.name);
       },
     },
     tools: {
       register(definition) {
-        toolDef = definition;
-        return () => {};
+        tools.set(definition.name, definition);
+        return () => tools.delete(definition.name);
       },
     },
   };
   apply(ctx);
-  return { ctx, tasks, calls, commandDef, toolDef, agent: makeAgent() };
+  return {
+    ctx,
+    tasks,
+    calls,
+    followups,
+    warnings,
+    commands,
+    tools,
+    commandDef: commands.get('loop'),
+    loopsCommandDef: commands.get('loops'),
+    toolDef: tools.get('ScheduleWakeup'),
+    makeAgent(id = 'session-1', cwd = undefined) {
+      return makeAgent(id, cwd, { followups });
+    },
+    dispose() {
+      for (const cleanup of cleanups.splice(0)) cleanup();
+    },
+  };
 }
 
-async function runCommand(harness, rawInput, agent = harness.agent) {
-  return await harness.commandDef.handler({
+async function runCommand(harness, name, rawInput, agent = harness.makeAgent()) {
+  return await harness.commands.get(name).handler({
     rawInput,
     agent,
     attachments: [],
@@ -129,286 +196,459 @@ async function runCommand(harness, rawInput, agent = harness.agent) {
   });
 }
 
-async function runTool(harness, args, agent = harness.agent) {
-  return await harness.toolDef.execute(args, {
+async function runTool(harness, args, agent = harness.makeAgent()) {
+  const result = await harness.toolDef.execute(args, {
     agent,
     signal: new AbortController().signal,
   });
+  return JSON.parse(result);
 }
 
-test('registers the loop command and loop_wakeup tool', () => {
+test('registers Claude-compatible /loop, DSH /loops, and ScheduleWakeup', () => {
   const harness = createHarness();
-  assert.equal(harness.commandDef.name, 'loop');
-  assert.match(harness.commandDef.description, /repeatedly/);
-  assert.equal(harness.toolDef.name, 'loop_wakeup');
-  assert.equal(harness.toolDef.host, 'independent');
-  assert.equal(harness.toolDef.output.schema.type, 'string');
+  try {
+    assert.equal(harness.commandDef.name, 'loop');
+    assert.match(harness.commandDef.description, /Claude Code \/loop compatible/);
+    assert.equal(harness.loopsCommandDef.name, 'loops');
+    assert.equal(harness.toolDef.name, 'ScheduleWakeup');
+    assert.equal(harness.toolDef.host, 'independent');
+    assert.equal(harness.toolDef.output.schema.type, 'string');
+    assert.deepEqual(Object.keys(harness.toolDef.parameters.properties), [
+      'delaySeconds', 'reason', 'prompt', 'stop', 'noop',
+    ]);
+    assert.equal(harness.tools.has('loop_wakeup'), false);
+  } finally {
+    harness.dispose();
+  }
 });
 
-test('creates a fixed interval loop targeting the calling session', async () => {
+test('fixed loop creates a cron task and executes the parsed prompt immediately', async () => {
   const harness = createHarness();
-  const result = await runCommand(harness, '5m check the deploy');
-  assert.equal(result.kind, 'success');
-  assert.match(result.text, /Loop started/);
-  assert.match(result.text, /fixed · every 5m/);
-  assert.equal(harness.tasks.size, 1);
-  const [task] = harness.tasks.values();
-  assert.equal(task.kind, 'every');
-  assert.equal(task.everySeconds, 300);
-  assert.equal(task.prompt, 'check the deploy');
-  assert.equal(task.target.kind, 'session');
-  assert.equal(task.target.sessionId, 'session-1');
-  assert.equal(task.title, `${TITLE_PREFIX}check the deploy`);
-  assert.equal(harness.calls[0].actorSessionId, 'session-1');
+  try {
+    const result = await runCommand(harness, 'loop', '5m check the deploy');
+    assert.equal(result.kind, 'success');
+    assert.match(result.text, /Loop scheduled in fixed-interval mode/);
+    assert.match(result.text, /Cron: \*\/5 \* \* \* \*/);
+    assert.match(result.text, /every 5m/);
+    assert.match(result.text, /Expires:/);
+    assert.match(result.text, /First run: executed now/);
+    assert.equal(harness.tasks.size, 1);
+    const [task] = harness.tasks.values();
+    assert.equal(task.kind, 'cron');
+    assert.equal(task.expression, '*/5 * * * *');
+    assert.equal(task.prompt, 'check the deploy');
+    assert.equal(task.title, `${TITLE_PREFIX}check the deploy`);
+    assert.equal(task.target.kind, 'session');
+    assert.equal(task.target.sessionId, 'session-1');
+    assert.equal(task.createdAt.length > 0, true);
+    const run = harness.calls.find(call => call.op === 'run');
+    assert.equal(run.prompt, 'check the deploy');
+    assert.equal(harness.calls[0].op, 'create');
+    assert.equal(harness.calls[0].actorSessionId, 'session-1');
+  } finally {
+    harness.dispose();
+  }
 });
 
-test('creates a self-paced loop with an immediate first iteration and a wakeup contract', async () => {
+test('fixed loop rounds non-cron intervals and tells the user', async () => {
   const harness = createHarness();
-  const result = await runCommand(harness, 'check the deploy');
-  assert.equal(result.kind, 'success');
-  assert.match(result.text, /self-paced/);
-  const [task] = harness.tasks.values();
-  assert.equal(task.kind, 'after');
-  assert.equal(task.afterSeconds, 1);
-  assert.ok(task.prompt.startsWith(SELF_PACED_MARKER));
-  assert.match(task.prompt, /loop_wakeup/);
-  assert.ok(task.prompt.endsWith('check the deploy'));
+  try {
+    const result = await runCommand(harness, 'loop', '7m check the deploy');
+    assert.equal(result.kind, 'success');
+    assert.match(result.text, /Cron: \*\/6 \* \* \* \*/);
+    assert.match(result.text, /Rounded interval: from 7m to every 6m/);
+    const [task] = harness.tasks.values();
+    assert.equal(task.expression, '*/6 * * * *');
+    assert.equal(task.prompt, 'check the deploy');
+  } finally {
+    harness.dispose();
+  }
 });
 
-test('bare and interval-only invocations load .dsh/loop.md as the default prompt', async () => {
+test('fixed loop with a trailing every clause is scheduled and run now', async () => {
+  const harness = createHarness();
+  try {
+    const result = await runCommand(harness, 'loop', 'check the deploy every 2 hours');
+    assert.equal(result.kind, 'success');
+    assert.match(result.text, /Cron: 0 \*\/2 \* \* \*/);
+    const [task] = harness.tasks.values();
+    assert.equal(task.kind, 'cron');
+    assert.equal(task.expression, '0 */2 * * *');
+    assert.equal(task.prompt, 'check the deploy');
+    assert.equal(harness.calls.find(call => call.op === 'run').prompt, 'check the deploy');
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('interval-only fixed loop and bare dynamic loop load .claude/loop.md', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-loop-plugin-'));
+  const harness = createHarness();
   try {
     const cwd = path.join(root, 'project');
-    await fs.mkdir(path.join(cwd, '.dsh'), { recursive: true });
-    await fs.writeFile(path.join(cwd, '.dsh', 'loop.md'), 'Keep the release branch healthy.\n', 'utf8');
-    const harness = createHarness();
-    const agent = makeAgent('session-1', cwd);
+    await fs.mkdir(path.join(cwd, '.claude'), { recursive: true });
+    await fs.writeFile(path.join(cwd, '.claude', 'loop.md'), 'Keep the release branch healthy.\n', 'utf8');
+    const agent = harness.makeAgent('session-1', cwd);
 
-    const dynamic = await runCommand(harness, '', agent);
-    assert.equal(dynamic.kind, 'success');
-    assert.match(dynamic.text, /default \(\.dsh\/loop\.md\)/);
-    const dynamicTask = [...harness.tasks.values()][0];
-    assert.ok(dynamicTask.prompt.includes('Keep the release branch healthy.'));
-
-    const fixed = await runCommand(harness, '15m', agent);
+    const fixed = await runCommand(harness, 'loop', '15m', agent);
     assert.equal(fixed.kind, 'success');
-    const fixedTask = [...harness.tasks.values()][1];
-    assert.equal(fixedTask.prompt, 'Keep the release branch healthy.');
+    assert.match(fixed.text, /Prompt: default \(\.claude\/loop\.md\)/);
+    const fixedTask = [...harness.tasks.values()][0];
+    assert.equal(fixedTask.kind, 'cron');
+    assert.match(fixedTask.prompt, /re-read the current loop\.md/i);
+    const initialFixedPrompt = harness.calls.find(call => call.op === 'run').prompt;
+    assert.match(initialFixedPrompt, /# \/loop tick — loop\.md tasks/);
+    assert.match(initialFixedPrompt, /Keep the release branch healthy\./);
+
+    const dynamic = await runCommand(harness, 'loop', '', agent);
+    assert.equal(dynamic.kind, 'success');
+    assert.match(dynamic.text, /dynamic mode/);
+    assert.equal(harness.tasks.size, 1);
+    const firstDynamic = harness.followups[0].content[0].text;
+    assert.match(firstDynamic, /# \/loop — loop\.md tasks with dynamic pacing/);
+    assert.match(firstDynamic, /Keep the release branch healthy\./);
+    assert.equal(firstDynamic.includes(AUTONOMOUS_DYNAMIC_SENTINEL), true);
   } finally {
+    harness.dispose();
     await fs.rm(root, { recursive: true, force: true });
   }
 });
 
-test('lists non-ended loops belonging to this session', async () => {
+test('interval-only fixed loop without loop.md uses the autonomous default prompt', async () => {
   const harness = createHarness();
-  await runCommand(harness, '5m check the deploy');
-  await runCommand(harness, '10m check the build');
-  const other = makeAgent('session-2');
-  await runCommand(harness, '1m other session', other);
-  const unrelated = [...harness.tasks.values()][0];
-  unrelated.title = 'unrelated task';
-
-  const result = await runCommand(harness, 'list');
-  assert.equal(result.kind, 'success');
-  assert.match(result.text, /Loops in this session \(1\)/);
-  assert.match(result.text, /check the build/);
-  assert.doesNotMatch(result.text, /check the deploy/);
-  assert.doesNotMatch(result.text, /other session/);
+  try {
+    const result = await runCommand(harness, 'loop', '15m');
+    assert.equal(result.kind, 'success');
+    const [task] = harness.tasks.values();
+    const run = harness.calls.find(call => call.op === 'run');
+    assert.equal(run.prompt, AUTONOMOUS_LOOP_CHECK);
+    assert.match(task.prompt, /recurring cron will fire the next tick automatically/);
+    assert.match(task.prompt, /do not call `ScheduleWakeup`/);
+    assert.equal(task.kind, 'cron');
+    assert.equal(task.expression, '*/15 * * * *');
+    assert.equal(task.title, `${TITLE_PREFIX}autonomous default`);
+  } finally {
+    harness.dispose();
+  }
 });
 
-test('stops loops by short id, by single-active convenience, and by all', async () => {
+test('prompt-only invocation runs now through followup and creates no task yet', async () => {
   const harness = createHarness();
-  await runCommand(harness, '5m check the deploy');
-  const first = [...harness.tasks.keys()][0];
-  const shortId = first.slice('schedule-'.length, 'schedule-'.length + 8);
-
-  const stopped = await runCommand(harness, `stop ${shortId}`);
-  assert.equal(stopped.kind, 'success');
-  assert.match(stopped.text, /Stopped loop/);
-  assert.equal(harness.tasks.size, 0);
-
-  await runCommand(harness, '5m first');
-  const single = await runCommand(harness, 'stop');
-  assert.equal(single.kind, 'success');
-  assert.equal(harness.tasks.size, 0);
-
-  await runCommand(harness, '5m first');
-  await runCommand(harness, '10m second');
-  const multiple = await runCommand(harness, 'stop');
-  assert.equal(multiple.kind, 'error');
-  assert.match(multiple.text, /Multiple active loops/);
-
-  const all = await runCommand(harness, 'stop all');
-  assert.equal(all.kind, 'success');
-  assert.match(all.text, /Stopped 2 loops/);
-  assert.equal(harness.tasks.size, 0);
+  try {
+    const result = await runCommand(harness, 'loop', 'check the deploy');
+    assert.equal(result.kind, 'success');
+    assert.match(result.text, /Loop started in dynamic mode/);
+    assert.equal(harness.tasks.size, 0);
+    assert.equal(harness.followups.length, 1);
+    const prompt = harness.followups[0].content[0].text;
+    assert.equal(harness.followups[0].source.kind, 'user');
+    assert.match(prompt, /^# \/loop — dynamic mode/);
+    assert.match(prompt, /Run the parsed prompt now/);
+    assert.match(prompt, /## Task \(run this now\)\n\ncheck the deploy/);
+    assert.match(prompt, /ScheduleWakeup/);
+    assert.match(prompt, /\/loop check the deploy/);
+    assert.match(prompt, /noop/);
+    assert.doesNotMatch(prompt, /loop_wakeup|Continuation policy|state="working"/);
+  } finally {
+    harness.dispose();
+  }
 });
 
-test('pauses, resumes, and shows loops by short id', async () => {
+test('bare dynamic /loop runs the full autonomous default and uses the dynamic sentinel', async () => {
   const harness = createHarness();
-  await runCommand(harness, '5m check the deploy');
-  const [task] = harness.tasks.values();
-  const shortId = task.id.slice('schedule-'.length, 'schedule-'.length + 8);
-
-  const shown = await runCommand(harness, `show ${shortId}`);
-  assert.equal(shown.kind, 'success');
-  assert.match(shown.text, /Status: active/);
-  assert.match(shown.text, /fixed · every 5m/);
-  assert.match(shown.text, /check the deploy/);
-
-  const paused = await runCommand(harness, `pause ${shortId}`);
-  assert.equal(paused.kind, 'success');
-  assert.equal(task.status, 'paused');
-  const listed = await runCommand(harness, 'list');
-  assert.match(listed.text, /paused · fixed · every 5m/);
-
-  const resumed = await runCommand(harness, `resume ${shortId}`);
-  assert.equal(resumed.kind, 'success');
-  assert.equal(task.status, 'active');
-
-  const alreadyActive = await runCommand(harness, `resume ${shortId}`);
-  assert.match(alreadyActive.text, /already active/);
-  const pausedAgain = await runCommand(harness, `pause ${shortId}`);
-  assert.match(pausedAgain.text, /Paused loop/);
-  const pauseAgain = await runCommand(harness, `pause ${shortId}`);
-  assert.match(pauseAgain.text, /already paused/);
+  try {
+    const result = await runCommand(harness, 'loop', '');
+    assert.equal(result.kind, 'success');
+    assert.equal(harness.tasks.size, 0);
+    assert.equal(harness.followups.length, 1);
+    const prompt = harness.followups[0].content[0].text;
+    assert.match(prompt, /^# \/loop — autonomous default with dynamic pacing/);
+    assert.match(prompt, /# Autonomous loop check/);
+    assert.match(prompt, /You're being invoked on a timer/);
+    assert.match(prompt, /autonomous default in dynamic-pacing mode/);
+    assert.ok(prompt.includes(AUTONOMOUS_DYNAMIC_SENTINEL));
+    assert.match(prompt, /ScheduleWakeup/);
+    assert.doesNotMatch(prompt, /Monitor|loop_wakeup|TaskStop|PushNotification/);
+  } finally {
+    harness.dispose();
+  }
 });
 
-test('loop_wakeup reschedules an ended self-paced loop with working state and can stop it', async () => {
+test('ScheduleWakeup creates a self-paced task from the loop prompt and clamps delay', async () => {
   const harness = createHarness();
-  await runCommand(harness, 'check the deploy');
-  const [task] = harness.tasks.values();
-  task.status = 'ended';
+  try {
+    await runCommand(harness, 'loop', 'check the deploy');
+    const first = await runTool(harness, {
+      delaySeconds: 120,
+      reason: 'waiting on CI run',
+      prompt: '/loop check the deploy',
+      noop: false,
+    });
+    assert.equal(first.clampedDelaySeconds, 120);
+    assert.equal(first.wasClamped, false);
+    assert.equal(typeof first.scheduledFor, 'number');
+    assert.equal(harness.tasks.size, 1);
+    const [task] = harness.tasks.values();
+    assert.equal(task.kind, 'after');
+    assert.equal(task.afterSeconds, 120);
+    assert.equal(task.status, 'active');
+    assert.equal(task.target.kind, 'session');
+    assert.match(task.prompt, /^# \/loop — dynamic mode/);
+    assert.match(task.prompt, /## Task \(run this now\)\n\ncheck the deploy/);
+    assert.match(task.prompt, /\/loop check the deploy/);
 
-  const rescheduled = await runTool(harness, {
-    schedule_id: task.id,
-    state: 'working',
-    delay_seconds: 120,
-    reason: 'finishing verification',
-  });
-  assert.match(rescheduled, /Next self-paced iteration scheduled in 2m/);
-  assert.match(rescheduled, /state: working/);
-  assert.match(rescheduled, /finishing verification/);
-  assert.equal(task.status, 'active');
-  assert.equal(task.kind, 'after');
-  assert.equal(task.afterSeconds, 120);
-
-  task.status = 'ended';
-  const stopped = await runTool(harness, { schedule_id: task.id, stop: true });
-  assert.match(stopped, /Stopped self-paced loop/);
-  assert.equal(harness.tasks.size, 0);
+    const firstId = task.id;
+    task.status = 'ended';
+    const second = await runTool(harness, {
+      delaySeconds: 10,
+      reason: 'quiet PR, wait longer',
+      prompt: '/loop check the deploy',
+      noop: true,
+    });
+    assert.equal(second.clampedDelaySeconds, 60);
+    assert.equal(second.wasClamped, true);
+    assert.equal(harness.tasks.size, 1);
+    const same = [...harness.tasks.values()][0];
+    assert.equal(same.id, firstId);
+    assert.equal(same.status, 'active');
+    assert.equal(same.afterSeconds, 60);
+  } finally {
+    harness.dispose();
+  }
 });
 
-test('loop_wakeup enforces state-specific delay ceilings and reasons', async () => {
+test('ScheduleWakeup for the autonomous sentinel stores the short dynamic tick prompt', async () => {
   const harness = createHarness();
-  await runCommand(harness, 'check the deploy');
-  const [task] = harness.tasks.values();
-  task.status = 'ended';
-
-  await assert.rejects(
-    () => runTool(harness, { schedule_id: task.id, delay_seconds: 60 }),
-    /state is required/,
-  );
-  await assert.rejects(
-    () => runTool(harness, { schedule_id: task.id, state: 'working', delay_seconds: 181 }),
-    /For state "working", delay_seconds must be an integer from 30 through 180/,
-  );
-  await assert.rejects(
-    () => runTool(harness, { schedule_id: task.id, state: 'working', delay_seconds: 29 }),
-    /30 through 180/,
-  );
-  await assert.rejects(
-    () => runTool(harness, { schedule_id: task.id, state: 'waiting', delay_seconds: 1800 }),
-    /requires a short reason/,
-  );
-  await assert.rejects(
-    () => runTool(harness, { schedule_id: task.id, state: 'waiting', delay_seconds: 180, reason: 'blocked' }),
-    /181 through 1800/,
-  );
-  await assert.rejects(
-    () => runTool(harness, { schedule_id: task.id, state: 'idle', delay_seconds: 1800, reason: 'no work left' }),
-    /1801 through 3600/,
-  );
-
-  const waiting = await runTool(harness, {
-    schedule_id: task.id,
-    state: 'waiting',
-    delay_seconds: 1800,
-    reason: 'device unavailable until tomorrow',
-  });
-  assert.match(waiting, /state: waiting/);
-  assert.equal(task.status, 'active');
-  assert.equal(task.afterSeconds, 1800);
-
-  task.status = 'ended';
-  const idle = await runTool(harness, {
-    schedule_id: task.id,
-    state: 'idle',
-    delay_seconds: 3600,
-    reason: 'no actionable work; monitoring only',
-  });
-  assert.match(idle, /state: idle/);
-  assert.equal(task.afterSeconds, 3600);
-
-  task.status = 'ended';
-  const working = await runTool(harness, {
-    schedule_id: task.id,
-    state: 'working',
-    delay_seconds: 30,
-  });
-  assert.match(working, /state: working/);
-  assert.equal(task.afterSeconds, 30);
+  try {
+    await runCommand(harness, 'loop', '');
+    const out = await runTool(harness, {
+      delaySeconds: 1200,
+      reason: 'quiet branch; check again in 20 minutes',
+      prompt: AUTONOMOUS_DYNAMIC_SENTINEL,
+      noop: true,
+    });
+    assert.equal(out.clampedDelaySeconds, 1200);
+    const [task] = harness.tasks.values();
+    assert.equal(task.kind, 'after');
+    assert.equal(task.afterSeconds, 1200);
+    assert.equal(task.title, `${TITLE_PREFIX}autonomous default`);
+    assert.match(task.prompt, /^# \/loop tick — autonomous default \(dynamic pacing\)/);
+    assert.match(task.prompt, /Run the autonomous check using the loop instructions established earlier/);
+    assert.match(task.prompt, /call `ScheduleWakeup` again/);
+    assert.equal(task.prompt.includes(AUTONOMOUS_DYNAMIC_SENTINEL), true);
+    assert.equal(task.prompt.includes(AUTONOMOUS_LOOP_CHECK), false);
+  } finally {
+    harness.dispose();
+  }
 });
 
-test('loop_wakeup rejects fixed loops, other sessions, and stopping with extra fields', async () => {
+test('ScheduleWakeup autonomous tick re-reads loop.md when present', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-loop-plugin-'));
   const harness = createHarness();
-  await runCommand(harness, '5m check the deploy');
-  const fixedTask = [...harness.tasks.values()][0];
-  await assert.rejects(
-    () => runTool(harness, { schedule_id: fixedTask.id, state: 'working', delay_seconds: 60 }),
-    /not a self-paced \/loop task/,
-  );
-
-  await runCommand(harness, 'check the deploy');
-  const dynamicTask = [...harness.tasks.values()].find(task => task.kind === 'after');
-  const other = makeAgent('session-2');
-  await assert.rejects(
-    () => runTool(harness, { schedule_id: dynamicTask.id, state: 'working', delay_seconds: 60 }, other),
-    /different session/,
-  );
-  await assert.rejects(
-    () => runTool(harness, { schedule_id: dynamicTask.id, state: 'working', delay_seconds: 60, stop: true }),
-    /When stopping, omit state and delay_seconds/,
-  );
-  await assert.rejects(
-    () => runTool(harness, { schedule_id: dynamicTask.id, state: 'working', stop: true }),
-    /When stopping, omit state and delay_seconds/,
-  );
+  try {
+    const cwd = path.join(root, 'project');
+    await fs.mkdir(path.join(cwd, '.claude'), { recursive: true });
+    await fs.writeFile(path.join(cwd, '.claude', 'loop.md'), 'Check PR #42 and update the docs.\n', 'utf8');
+    const agent = harness.makeAgent('session-1', cwd);
+    await runCommand(harness, 'loop', '', agent);
+    await runTool(harness, {
+      delaySeconds: 1200,
+      reason: 'follow loop.md',
+      prompt: AUTONOMOUS_DYNAMIC_SENTINEL,
+      noop: false,
+    }, agent);
+    const [task] = harness.tasks.values();
+    assert.equal(task.title, `${TITLE_PREFIX}loop.md tasks`);
+    assert.match(task.prompt, /^# \/loop tick — loop\.md tasks \(dynamic pacing\)/);
+    assert.match(task.prompt, /re-read the current loop\.md/);
+    assert.match(task.prompt, /\.claude\/loop\.md/);
+    assert.match(task.prompt, /edits to loop\.md take effect on this iteration/);
+    assert.equal(task.prompt.includes(AUTONOMOUS_DYNAMIC_SENTINEL), true);
+  } finally {
+    harness.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });
 
-test('load migrates legacy self-paced prompts and shortens stale long waits', async () => {
+test('ScheduleWakeup stop ends only dynamic wakeups and ignores other fields', async () => {
   const harness = createHarness();
-  await runCommand(harness, 'check the deploy');
-  const [task] = harness.tasks.values();
-  task.prompt = [
-    SELF_PACED_MARKER,
-    'You are running one iteration of a self-paced loop. Complete the task below, then decide whether to continue.',
-    '',
-    '- To continue, call the `loop_wakeup` tool with schedule_id, delay_seconds (an integer from 60 through 3600), and a short reason.',
-    '- Choose a short delay while work is active or nearly done; choose a longer delay when little is changing.',
-    '',
-    'Task:',
-    'check the deploy',
-  ].join('\n');
-  task.afterSeconds = 3600;
-  task.scheduledAt = new Date(Date.now() + 3600_000).toISOString();
+  try {
+    await runCommand(harness, 'loop', '5m fixed monitor');
+    await runCommand(harness, 'loop', 'watch the PR');
+    await runTool(harness, {
+      delaySeconds: 1200,
+      reason: 'watching PR',
+      prompt: '/loop watch the PR',
+      noop: true,
+    });
+    assert.equal(harness.tasks.size, 2);
+    const out = await runTool(harness, {
+      stop: true,
+      delaySeconds: 'ignored',
+      reason: 123,
+      prompt: null,
+      noop: 'ignored',
+    });
+    assert.deepEqual(out, { stopped: true, cancelledWakeups: 1 });
+    assert.equal(harness.tasks.size, 1);
+    const remaining = [...harness.tasks.values()][0];
+    assert.equal(remaining.kind, 'cron');
+    assert.equal(remaining.prompt, 'fixed monitor');
 
-  apply(harness.ctx);
-  await new Promise(resolve => setTimeout(resolve, 20));
+    const none = await runTool(harness, { stop: true });
+    assert.deepEqual(none, { stopped: true, cancelledWakeups: 0 });
+  } finally {
+    harness.dispose();
+  }
+});
 
-  assert.ok(task.prompt.includes(SELF_PACED_POLICY_VERSION));
-  assert.match(task.prompt, /state="working"/);
-  assert.match(task.prompt, /check the deploy/);
-  assert.equal(task.afterSeconds, 30);
-  assert.equal(task.status, 'active');
+test('ScheduleWakeup validates required fields and refuses fixed-loop prompts', async () => {
+  const harness = createHarness();
+  try {
+    const base = { delaySeconds: 120, reason: 'watching CI', prompt: '/loop watch CI', noop: false };
+    await assert.rejects(() => runTool(harness, { ...base, delaySeconds: undefined }), /delaySeconds is required/);
+    await assert.rejects(() => runTool(harness, { ...base, delaySeconds: '120' }), /finite number/);
+    await assert.rejects(() => runTool(harness, { ...base, reason: ' ' }), /reason is required/);
+    await assert.rejects(() => runTool(harness, { ...base, prompt: '' }), /prompt is required/);
+    await assert.rejects(() => runTool(harness, { ...base, noop: undefined }), /noop must be true or false/);
+    await assert.rejects(() => runTool(harness, { ...base, prompt: '/loop 5m fixed monitor' }), /only continues self-paced loops/);
+    assert.equal(harness.tasks.size, 0);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('DSH /loops management lists, pauses, resumes, shows, and stops loops', async () => {
+  const harness = createHarness();
+  try {
+    await runCommand(harness, 'loop', '5m check the deploy');
+    await runCommand(harness, 'loop', '10m check the build');
+    const firstTask = [...harness.tasks.values()][0];
+    const secondTask = [...harness.tasks.values()][1];
+    const firstShort = firstTask.id.slice('schedule-'.length, 'schedule-'.length + 8);
+    const secondShort = secondTask.id.slice('schedule-'.length, 'schedule-'.length + 8);
+
+    const listed = await runCommand(harness, 'loops', 'list');
+    assert.equal(listed.kind, 'success');
+    assert.match(listed.text, /Loops in this session \(2\)/);
+    assert.match(listed.text, /check the deploy/);
+    assert.match(listed.text, /check the build/);
+    assert.match(listed.text, /fixed · cron \*\/5 \* \* \* \*/);
+
+    const shown = await runCommand(harness, 'loops', `show ${firstShort}`);
+    assert.equal(shown.kind, 'success');
+    assert.match(shown.text, /Status: active/);
+    assert.match(shown.text, /fixed · cron \*\/5 \* \* \* \*/);
+    assert.match(shown.text, /check the deploy/);
+
+    assert.equal((await runCommand(harness, 'loops', `pause ${firstShort}`)).kind, 'success');
+    assert.equal(firstTask.status, 'paused');
+    assert.match((await runCommand(harness, 'loops', `pause ${firstShort}`)).text, /already paused/);
+    assert.match((await runCommand(harness, 'loops', 'list')).text, /paused · fixed/);
+    assert.equal((await runCommand(harness, 'loops', `resume ${firstShort}`)).kind, 'success');
+    assert.equal(firstTask.status, 'active');
+    assert.match((await runCommand(harness, 'loops', `resume ${firstShort}`)).text, /already active/);
+
+    const stopped = await runCommand(harness, 'loops', `stop ${secondShort}`);
+    assert.equal(stopped.kind, 'success');
+    assert.match(stopped.text, /Stopped loop/);
+    assert.equal(harness.tasks.has(secondTask.id), false);
+
+    const single = await runCommand(harness, 'loops', 'stop');
+    assert.equal(single.kind, 'success');
+    assert.equal(harness.tasks.size, 0);
+
+    await runCommand(harness, 'loop', '5m first');
+    await runCommand(harness, 'loop', '10m second');
+    const multiple = await runCommand(harness, 'loops', 'stop');
+    assert.equal(multiple.kind, 'error');
+    assert.match(multiple.text, /Multiple active loops/);
+    const all = await runCommand(harness, 'loops', 'stop all');
+    assert.equal(all.kind, 'success');
+    assert.match(all.text, /Stopped 2 loops/);
+    assert.equal(harness.tasks.size, 0);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('/loops help shows Claude-compatible syntax and DSH extension commands', async () => {
+  const harness = createHarness();
+  try {
+    const result = await runCommand(harness, 'loops', 'help');
+    assert.equal(result.kind, 'success');
+    assert.match(result.text, /\/loop \[interval\] <prompt>/);
+    assert.match(result.text, /DSH extensions:/);
+    assert.match(result.text, /\/loops list/);
+    assert.match(result.text, /30 days/);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('load migrates legacy self-paced prompt markers without changing timing', async () => {
+  const legacy = {
+    kind: 'after',
+    title: 'Loop · check the deploy',
+    prompt: [
+      LEGACY_SELF_PACED_MARKER,
+      'Continuation policy: dsh-loop-policy-v3',
+      'You are running one iteration of a self-paced loop.',
+      '',
+      'Task:',
+      'check the deploy',
+    ].join('\n'),
+    afterSeconds: 3600,
+    scheduledAt: new Date(Date.now() + 3600_000).toISOString(),
+    status: 'active',
+  };
+  const harness = createHarness([legacy]);
+  try {
+    await settle();
+    const [task] = harness.tasks.values();
+    assert.equal(task.afterSeconds, 3600);
+    assert.equal(task.status, 'active');
+    assert.match(task.prompt, /^# \/loop — dynamic mode/);
+    assert.match(task.prompt, /## Task \(run this now\)\n\ncheck the deploy/);
+    assert.match(task.prompt, /\/loop check the deploy/);
+    assert.equal(task.prompt.includes(LEGACY_SELF_PACED_MARKER), false);
+    assert.match(task.prompt, /ScheduleWakeup/);
+    assert.doesNotMatch(task.prompt, /loop_wakeup|state="working"/);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('load expires loops older than 30 days and keeps fresh loops', async () => {
+  const old = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString();
+  const fresh = new Date(Date.now() - 29 * 24 * 60 * 60 * 1000).toISOString();
+  const harness = createHarness([
+    {
+      kind: 'cron',
+      title: 'Loop · old loop',
+      prompt: 'old loop',
+      expression: '*/5 * * * *',
+      timeZone: 'UTC',
+      scheduledAt: new Date(Date.now() + 60_000).toISOString(),
+      createdAt: old,
+      updatedAt: old,
+    },
+    {
+      kind: 'cron',
+      title: 'Loop · fresh loop',
+      prompt: 'fresh loop',
+      expression: '*/5 * * * *',
+      timeZone: 'UTC',
+      scheduledAt: new Date(Date.now() + 60_000).toISOString(),
+      createdAt: fresh,
+      updatedAt: fresh,
+    },
+  ]);
+  try {
+    await settle();
+    const titles = [...harness.tasks.values()].map(task => task.title);
+    assert.deepEqual(titles, ['Loop · fresh loop']);
+  } finally {
+    harness.dispose();
+  }
 });

@@ -1,7 +1,7 @@
 {
   "name": "dsh-loop",
-  "version": "0.1.1",
-  "description": "Claude-Code-style /loop for DeepSeek Harness: fixed-interval and self-paced recurring prompts in the current session.",
+  "version": "0.2.0",
+  "description": "Claude Code-aligned /loop for DeepSeek Harness: cron fixed intervals, model-paced ScheduleWakeup loops, and loop.md autonomous checks.",
   "private": true,
   "license": "MIT",
   "type": "module",
