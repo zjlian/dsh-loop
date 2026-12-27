@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import {
   AUTONOMOUS_DYNAMIC_SENTINEL,
   CLAUDE_CODE_PARITY_VERSION,
@@ -178,6 +180,8 @@ async function deliverNow(agent, text) {
     throw new Error('This Agent cannot accept an immediate follow-up prompt.');
   }
   await agent.followup({
+    id: randomUUID(),
+    role: 'user',
     content: [{ type: 'text', text }],
     source: { kind: 'user' },
   });

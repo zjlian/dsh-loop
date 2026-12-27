@@ -104,6 +104,10 @@ plugin_manager install_bundle target="<absolute path to dsh-loop>"
 
 依赖已启用的 `commands`、`schedule`、`tools` 服务。安装或更新后调用 `set_plugin` 重载即可生效。
 
+## 兼容性
+
+`engines.dsh` 声明为 `>=0.3.0-rc.4`，不锁定具体发布版本。插件只依赖 DSH 的公共 Host 扩展点（`commands`、`schedule`、`tools` 和 Agent 的 `followup`），不导入 DSH 内部包；如果未来的 DSH 破坏了这些插件 API，再按升级指南适配。
+
 ## 与 Claude Code 的边界
 
 这是 DSH 上的可运行移植，不是把 Claude Code 私有运行时打包进来。以下 Claude Code 能力在 DSH 当前没有一一对应工具，因此提示词按 DSH 可用能力做了最小改写：
@@ -121,8 +125,9 @@ plugin_manager install_bundle target="<absolute path to dsh-loop>"
 ## 开发与测试
 
 ```powershell
-cd C:\ws\ebc-camera\repo\dsh-loop-plugin
-node --test test/*.test.js
+git clone https://github.com/zjlian/dsh-loop.git
+cd dsh-loop
+npm test
 ```
 
 测试覆盖 Claude 解析与 cron 取整、`loop.md` 查找与截断、固定立即执行/tick 提示、动态初始提示、`ScheduleWakeup` 创建/复用/夹取/停止/校验、`/loops` 管理、旧任务迁移和 30 天过期。

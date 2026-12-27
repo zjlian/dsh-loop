@@ -1,6 +1,6 @@
 {
   "name": "dsh-loop",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Claude Code-aligned /loop for DeepSeek Harness: cron fixed intervals, model-paced ScheduleWakeup loops, and loop.md autonomous checks.",
   "private": true,
   "license": "MIT",
@@ -25,7 +25,7 @@
     "test": "node --test test/*.test.js"
   },
   "engines": {
-    "dsh": "^0.3.0-rc.4"
+    "dsh": ">=0.3.0-rc.4"
   },
   "dsh": {
     "bundle": {

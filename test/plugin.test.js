@@ -25,6 +25,12 @@ function makeAgent(id = 'session-1', cwd = undefined, actions = {}) {
       },
     },
     async followup(message) {
+      if (typeof message?.id !== 'string' || message.id.length === 0) {
+        throw new TypeError('followup requires a UserMessage with a non-empty id');
+      }
+      if (message.role !== 'user') {
+        throw new TypeError('followup requires a UserMessage with role "user"');
+      }
       actions.followups?.push(structuredClone(message));
     },
   };
@@ -340,6 +346,8 @@ test('prompt-only invocation runs now through followup and creates no task yet',
     assert.match(result.text, /Loop started in dynamic mode/);
     assert.equal(harness.tasks.size, 0);
     assert.equal(harness.followups.length, 1);
+    assert.match(harness.followups[0].id, /^[0-9a-f-]{36}$/i);
+    assert.equal(harness.followups[0].role, 'user');
     const prompt = harness.followups[0].content[0].text;
     assert.equal(harness.followups[0].source.kind, 'user');
     assert.match(prompt, /^# \/loop — dynamic mode/);
