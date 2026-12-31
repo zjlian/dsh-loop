@@ -24,6 +24,7 @@ import {
   summarizeText,
 } from './src/parser.js';
 import { resolveDefaultPrompt } from './src/prompt.js';
+import { errorText, failure, success } from './src/util.js';
 import {
   AUTONOMOUS_LOOP_CHECK,
   SCHEDULE_WAKEUP_DESCRIPTION,
@@ -45,14 +46,17 @@ const LOOP_COMMAND_DESCRIPTION = 'Run a prompt on a recurring interval or self-p
 const LOOP_COMMAND_HINT = '[interval] <prompt> | <prompt> every 2 hours';
 const LOOPS_COMMAND_DESCRIPTION = 'Manage /loop tasks in this session (DSH extension)';
 const LOOPS_COMMAND_HINT = 'list | show <id> | pause <id> | resume <id> | stop [id|all] | help';
-
-function success(text) {
-  return { kind: 'success', text };
-}
-
-function failure(text) {
-  return { kind: 'error', text };
-}
+const WAKEUP_OUTPUT_SCHEMA = {
+  type: 'object',
+  properties: {
+    stopped: { type: 'boolean' },
+    cancelledWakeups: { type: 'number' },
+    scheduledFor: { type: 'number' },
+    clampedDelaySeconds: { type: 'number' },
+    wasClamped: { type: 'boolean' },
+  },
+  additionalProperties: false,
+};
 
 function formatLocal(iso) {
   const date = new Date(iso);
@@ -72,14 +76,21 @@ function localTimeZone() {
   }
 }
 
-function errorText(error) {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function ownedLoop(task, agent) {
   return isLoopTask(task)
     && task.target?.kind === 'session'
     && task.target.sessionId === agent.session.id;
+}
+
+/** The Session's live working directory; `header.cwd` is only creation metadata. */
+function sessionCwd(ctx, agent) {
+  try {
+    const current = ctx.get?.('workingDirectory')?.get?.(agent.session);
+    if (typeof current === 'string' && current.length > 0) return current;
+  } catch {
+    // Fall back to the creation metadata when the optional owner is unavailable.
+  }
+  return agent.session.header?.cwd;
 }
 
 function modeDescription(task) {
@@ -102,6 +113,13 @@ function createLifecycle(ctx) {
   let timer = null;
   let disposed = false;
   let armSequence = 0;
+  // Any durable schedule write can change the nearest expiry, including writes
+  // made outside this plugin (the Schedule UI, another Session, migration).
+  // Listen to the Host's change event instead of only re-arming after our own
+  // commands; `arm` is serialized by `armSequence`, so bursts are harmless.
+  const disposeScheduleChanged = ctx.on('schedule/changed', () => {
+    void arm();
+  });
 
   async function sweep(now = Date.now()) {
     let tasks;
@@ -154,14 +172,12 @@ function createLifecycle(ctx) {
     timer.unref?.();
   }
 
-  void (async () => {
-    await sweep();
-    await arm();
-  })();
-
   return {
-    refresh() {
-      void arm();
+    start() {
+      void (async () => {
+        await sweep();
+        await arm();
+      })();
     },
     dispose() {
       disposed = true;
@@ -170,6 +186,7 @@ function createLifecycle(ctx) {
         clearTimeout(timer);
         timer = null;
       }
+      disposeScheduleChanged();
     },
     sweep,
   };
@@ -187,7 +204,7 @@ async function deliverNow(agent, text) {
   });
 }
 
-async function createFixedLoop(ctx, invocation, parsed, agent, lifecycle) {
+async function createFixedLoop(ctx, invocation, parsed, agent) {
   const tasks = await ctx.schedule.catalog();
   if (countPendingLoopTasks(tasks, agent) >= MAX_LOOP_TASKS_PER_SESSION) {
     return failure(`This session already has ${MAX_LOOP_TASKS_PER_SESSION} active or paused loops; the maximum is ${MAX_LOOP_TASKS_PER_SESSION}.`);
@@ -201,7 +218,7 @@ async function createFixedLoop(ctx, invocation, parsed, agent, lifecycle) {
   let promptSource;
 
   if (defaultMode) {
-    const resolved = await resolveDefaultPrompt({ cwd: agent.session.header.cwd });
+    const resolved = await resolveDefaultPrompt({ cwd: sessionCwd(ctx, agent) });
     if (resolved.file !== undefined) {
       initialPrompt = renderLoopMdFixedInitial(resolved.text, resolved.source);
       tickPrompt = renderLoopMdFixedTick();
@@ -233,30 +250,47 @@ async function createFixedLoop(ctx, invocation, parsed, agent, lifecycle) {
     target: { kind: 'session', sessionId: agent.session.id },
   }, agent.session.id, invocation.signal);
 
+  // `schedule.run` reports a non-throwing miss or busy refusal through a
+  // `code` result; only an admitted delivery returned the task entry.
+  let delivered = false;
   let runWarning = '';
   try {
-    await ctx.schedule.run({ id: entry.id });
+    const result = await ctx.schedule.run({ id: entry.id });
+    if (result !== null && typeof result === 'object' && typeof result.code === 'string') {
+      runWarning = result.code === 'schedule_execution_pending'
+        ? 'Could not deliver the immediate first run now: another execution of this task is already queued or running.'
+        : `Could not deliver the immediate first run now: ${result.code}.`;
+    } else if (result !== null && typeof result === 'object' && typeof result.scheduledAt === 'string') {
+      delivered = true;
+    } else {
+      runWarning = 'Could not deliver the immediate first run now: unexpected schedule result.';
+    }
   } catch (error) {
-    runWarning = ` Could not deliver the immediate first run now: ${errorText(error)}.`;
+    runWarning = `Could not deliver the immediate first run now: ${errorText(error)}.`;
   }
 
   // Claude's cron sentinel shows the full autonomous / loop.md instructions
   // on first delivery and a short reminder on subsequent ticks. The first run
   // above already delivered the full prompt, so persist the short reminder
   // for future cron occurrences without moving the committed next occurrence.
-  if (defaultMode) {
+  // Shorten only after the full instructions were actually delivered: if the
+  // immediate run failed, the next cron occurrence is the first delivery and
+  // must still carry the complete prompt.
+  if (defaultMode && delivered) {
     try {
-      await ctx.schedule.edit({
+      const shortened = await ctx.schedule.edit({
         id: entry.id,
         action: 'update',
         patch: { prompt: tickPrompt },
       }, agent.session.id, invocation.signal);
+      if (shortened !== null && typeof shortened === 'object' && typeof shortened.code === 'string') {
+        throw new Error(shortened.code);
+      }
     } catch (error) {
-      runWarning += ` Could not shorten the recurring tick prompt: ${errorText(error)}.`;
+      runWarning += `${runWarning.length > 0 ? ' ' : ''}Could not shorten the recurring tick prompt: ${errorText(error)}.`;
     }
   }
 
-  lifecycle.refresh();
   const id = shortLoopId(entry.id);
   const lines = [
     'Loop scheduled in fixed-interval mode.',
@@ -269,7 +303,9 @@ async function createFixedLoop(ctx, invocation, parsed, agent, lifecycle) {
   }
   if (defaultMode) lines.push(`Prompt: default (${promptSource})`);
   else lines.push(`Prompt: ${summarizeText(requestedPrompt, 100)}`);
-  lines.push('First run: executed now via the scheduled delivery path.');
+  lines.push(delivered
+    ? 'First run: executed now via the scheduled delivery path.'
+    : 'First run: not executed now; the warning below explains why.');
   if (runWarning.length > 0) lines.push(runWarning.trim());
   lines.push(`Manage: /loops show ${id} · /loops stop ${id}`);
   return success(lines.join('\n'));
@@ -279,7 +315,7 @@ async function createDynamicLoop(ctx, invocation, parsed, agent) {
   const requestedPrompt = parsed.prompt.trim();
   let firstPrompt;
   if (requestedPrompt.length === 0) {
-    const resolved = await resolveDefaultPrompt({ cwd: agent.session.header.cwd });
+    const resolved = await resolveDefaultPrompt({ cwd: sessionCwd(ctx, agent) });
     firstPrompt = resolved.file !== undefined
       ? renderLoopMdDynamicInitial(resolved.text, resolved.source)
       : renderAutonomousDynamicInitial();
@@ -296,12 +332,12 @@ async function createDynamicLoop(ctx, invocation, parsed, agent) {
   ].join('\n'));
 }
 
-async function executeLoopCommand(ctx, invocation, lifecycle) {
+async function executeLoopCommand(ctx, invocation) {
   const agent = invocation.agent;
   const depth = agent.session.header.delegationDepth ?? 0;
   if (depth > 0) return failure('Loops cannot be created from a delegated subagent session.');
   const parsed = parseLoopInput(invocation.rawInput);
-  if (parsed.mode === 'fixed') return await createFixedLoop(ctx, invocation, parsed, agent, lifecycle);
+  if (parsed.mode === 'fixed') return await createFixedLoop(ctx, invocation, parsed, agent);
   return await createDynamicLoop(ctx, invocation, parsed, agent);
 }
 
@@ -463,10 +499,10 @@ async function executeLoopsCommand(ctx, invocation) {
   }
 }
 
-async function renderWakeupTask(promptArg, agent) {
+async function renderWakeupTask(promptArg, agent, cwd) {
   const raw = promptArg.trim();
   if (raw === '' || raw === AUTONOMOUS_DYNAMIC_SENTINEL || raw.startsWith('<<autonomous-loop')) {
-    const loopMd = await resolveDefaultPrompt({ cwd: agent.session.header.cwd });
+    const loopMd = await resolveDefaultPrompt({ cwd });
     const custom = loopMd.file !== undefined ? loopMd : null;
     return {
       title: loopTitle(renderDefaultLoopTitle(custom)),
@@ -487,7 +523,7 @@ async function renderWakeupTask(promptArg, agent) {
         prompt: renderDynamicLoopPrompt(taskPrompt, raw),
       };
     }
-    const loopMd = await resolveDefaultPrompt({ cwd: agent.session.header.cwd });
+    const loopMd = await resolveDefaultPrompt({ cwd });
     const custom = loopMd.file !== undefined ? loopMd : null;
     return {
       title: loopTitle(renderDefaultLoopTitle(custom)),
@@ -501,15 +537,16 @@ async function renderWakeupTask(promptArg, agent) {
   };
 }
 
-function wakeupOutput(value) {
-  return JSON.stringify(value);
-}
-
-async function wakeLoop(ctx, rawArgs, exec, lifecycle) {
+async function wakeLoop(ctx, rawArgs, exec) {
   const agent = exec.agent;
   if (agent === undefined) throw new Error('ScheduleWakeup requires a calling agent.');
   const args = rawArgs !== null && typeof rawArgs === 'object' ? rawArgs : {};
   const stop = args.stop === true;
+  // Creation stays symmetric with `/loop`; a delegated session may still
+  // cancel its own pending dynamic wakeup.
+  if (!stop && (agent.session.header.delegationDepth ?? 0) > 0) {
+    throw new LoopInputError('Loops cannot be created from a delegated subagent session.');
+  }
 
   const allLoopTasks = (await ctx.schedule.catalog()).filter(task => ownedLoop(task, agent));
   const dynamicTasks = allLoopTasks.filter(isSelfPacedLoopTask);
@@ -523,8 +560,7 @@ async function wakeLoop(ctx, rawArgs, exec, lifecycle) {
       const result = await ctx.schedule.edit({ id: task.id, action: 'delete' }, agent.session.id, exec.signal);
       if (result !== null && typeof result === 'object' && result.deleted === true) cancelledWakeups += 1;
     }
-    lifecycle.refresh();
-    return wakeupOutput({ stopped: true, cancelledWakeups });
+    return { stopped: true, cancelledWakeups };
   }
 
   const delayInput = args.delaySeconds;
@@ -539,7 +575,7 @@ async function wakeLoop(ctx, rawArgs, exec, lifecycle) {
   if (typeof args.noop !== 'boolean') throw new LoopInputError('noop must be true or false unless stop is true.');
 
   const { delaySeconds, wasClamped } = clampWakeupDelay(delayInput);
-  const next = await renderWakeupTask(promptArg, agent);
+  const next = await renderWakeupTask(promptArg, agent, sessionCwd(ctx, agent));
   const timing = { kind: 'after', after_seconds: delaySeconds };
 
   let entry;
@@ -580,12 +616,11 @@ async function wakeLoop(ctx, rawArgs, exec, lifecycle) {
     }, agent.session.id, exec.signal);
   }
 
-  lifecycle.refresh();
-  return wakeupOutput({
+  return {
     scheduledFor: Date.parse(entry.scheduledAt),
     clampedDelaySeconds: delaySeconds,
     wasClamped,
-  });
+  };
 }
 
 async function migrateLegacySelfPacedLoops(ctx) {
@@ -615,14 +650,14 @@ async function migrateLegacySelfPacedLoops(ctx) {
   }
 }
 
-function register(ctx, lifecycle) {
+function register(ctx) {
   const disposeLoopCommand = ctx.commands.register({
     name: 'loop',
     description: LOOP_COMMAND_DESCRIPTION,
     input: { hint: LOOP_COMMAND_HINT },
     async handler(invocation) {
       try {
-        return await executeLoopCommand(ctx, invocation, lifecycle);
+        return await executeLoopCommand(ctx, invocation);
       } catch (error) {
         if (error instanceof LoopInputError) return failure(error.message);
         if (error instanceof Error && error.name === 'ScheduleInputError') {
@@ -681,11 +716,11 @@ function register(ctx, lifecycle) {
       },
     },
     output: {
-      schema: { type: 'string' },
-      render: (_args, value) => [{ type: 'text', text: String(value) }],
+      schema: WAKEUP_OUTPUT_SCHEMA,
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
     },
     async execute(args, exec) {
-      return await wakeLoop(ctx, args, exec, lifecycle);
+      return await wakeLoop(ctx, args, exec);
     },
   });
 
@@ -699,8 +734,17 @@ function register(ctx, lifecycle) {
 export function apply(ctx) {
   ctx.effect(() => {
     const lifecycle = createLifecycle(ctx);
-    const disposeRegistrations = register(ctx, lifecycle);
-    void migrateLegacySelfPacedLoops(ctx).then(() => lifecycle.refresh());
+    let disposeRegistrations;
+    try {
+      disposeRegistrations = register(ctx);
+    } catch (error) {
+      // A failed registration must not leave the expiry timer and the
+      // schedule listener running without their owning effect.
+      lifecycle.dispose();
+      throw error;
+    }
+    lifecycle.start();
+    void migrateLegacySelfPacedLoops(ctx);
     return () => {
       disposeRegistrations();
       lifecycle.dispose();

@@ -1,17 +1,16 @@
 /**
  * Session context settings: token budget steps and the per-turn reset policy.
  *
- * A budget is an upper bound on the conversation pressure at which DSH's own
- * summarizing compaction is triggered early, so a session never pays for a
- * larger window than its task needs. The reset policy drops the previous
+ * A budget is an upper bound on the projected next-request occupancy at which
+ * DSH's own summarizing compaction is triggered early, so a session never pays
+ * for a larger window than its task needs. The reset policy drops the previous
  * turn from the model-visible surface before a new user turn starts, which
  * is the zero-cost alternative for work whose earlier turns carry no value.
  *
  * @module dsh-loop/context-policy
  */
 
-export const CONTEXT_EVENT_TYPE = 'dsh-loop/context';
-export const CONTEXT_PROJECTION_KEY = 'loopContext';
+import { isRecord } from './util.js';
 
 /** Message source recorded on the empty reset replacement node (and on legacy visible markers). */
 export const RESET_SOURCE_KIND = 'dsh-loop/reset';
@@ -22,20 +21,11 @@ export const BUDGET_STEPS = Object.freeze([100_000, 200_000, 300_000, 400_000, 5
 /** Fraction of the budget at which compaction is triggered. */
 export const BUDGET_TRIGGER_RATIO = 0.9;
 
-/** Empty settings: DSH's native behavior for both budget and reset. */
-export const EMPTY_CONTEXT_SETTINGS = Object.freeze({});
-
-const STEP_LABELS = new Map(BUDGET_STEPS.map((tokens, index) => [tokens, `${(index + 1) * 100}K`]));
-
 export class ContextInputError extends Error {
   constructor(message) {
     super(message);
     this.name = 'ContextInputError';
   }
-}
-
-function isRecord(value) {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /** Validate one durable settings value; `undefined` when it carries nothing. */
@@ -75,7 +65,11 @@ export function applyContextChange(current, change) {
 
 /** Human label of one budget step, such as `300K`. */
 export function budgetLabel(tokens) {
-  return STEP_LABELS.get(tokens) ?? `${Math.round(tokens / 1000)}K`;
+  if (tokens >= 1_000_000) {
+    const millions = tokens / 1_000_000;
+    return `${Number.isInteger(millions) ? millions : Math.round(millions * 10) / 10}M`;
+  }
+  return `${Math.round(tokens / 1000)}K`;
 }
 
 /** Parse a budget written as `300K`, `1M`, `300000`, or `off`. */
@@ -113,7 +107,7 @@ export const CONTEXT_HELP_TEXT = [
   '',
   'Usage:',
   '  /context                       Show this session\'s settings',
-  '  /context budget <100K..1M|off> Set or clear the context budget',
+  '  /context budget <100K..1M|N|off> Set or clear the budget (N = any positive token count)',
   '  /context reset <on|off>        Drop the previous turn before a new user turn',
   '',
   'Budget: compaction starts once the conversation reaches 90% of the budget instead of the model\'s full window.',

@@ -3,7 +3,6 @@ window.__ModuleLoader__.load({
   id: "dsh-loop",
   factory(require) {
     const React = require("react");
-    const ReactDOM = require("react-dom");
     const h = React.createElement;
     /* ---- src/client/context-controls.js ---- */
     /* dsh-loop browser half: the New Session row's context-budget controls.
@@ -13,12 +12,16 @@ window.__ModuleLoader__.load({
      * is chosen and then a primary-colored tag with an inline clear button,
      * opening a ten-step slider popover; and a "reset each turn" checkbox.
      *
-     * Settings live on the Host. This half reads and writes them through two
-     * owner-only HTTP routes the Host half registers on the WebServer
+     * Settings live on the Host. This half reads and writes them through an
+     * owner-only HTTP route the Host half registers on the WebServer
      * (`GET`/`POST /__dsh_loop/context`), the channel dsh-tailnet uses for its
      * own settings panel: no generated Remote client, no `command/run` row in the
      * Session log for a UI click. The registration's inject face hands each
      * occurrence a runner bound to its Session.
+     *
+     * Everything visual stays inside the plugin's own slot entries: the composer
+     * dock pill opens a plugin-owned popover for the session limits instead of
+     * scanning or portalling into the host's ContextMeter dialog.
      */
 
     const NS = 'dsh-loop'
@@ -33,7 +36,7 @@ window.__ModuleLoader__.load({
         'budget.clear': '取消限制',
         'budget.clearTitle': '取消上下文限制，恢复模型默认',
         'budget.modelDefault': '模型默认 {window}',
-        'budget.hint': '到达预算的 90% 时提前压缩；低于模型默认值可节省缓存与输入费用。',
+        'budget.hint': '下一次请求的预测占用达到预算的 90% 时提前压缩；低于模型默认值会更早压缩，减少后续请求的上下文与输入量。DSH 自身阈值也可能更早触发。',
         'budget.above': '高于模型默认 {window}',
         'reset.label': '每轮重置',
         'reset.title': '每个新回合开始前丢弃上一回合；模型只看到系统提示和当前消息，不会收到“被重置”的提示。回合内的上下文长度限制仍然生效。',
@@ -46,6 +49,7 @@ window.__ModuleLoader__.load({
         'status.pillPrefix': '上限',
         'status.tooltip': '会话上下文上限 {limit} · 压缩阈值 {trigger} · 每轮重置：{reset}',
         'failed': '保存失败：{message}',
+        'failed.short': '保存失败',
       },
       en: {
         'budget.unset': 'Context length',
@@ -53,7 +57,7 @@ window.__ModuleLoader__.load({
         'budget.clear': 'Clear',
         'budget.clearTitle': 'Clear the budget and use the model default',
         'budget.modelDefault': 'model default {window}',
-        'budget.hint': 'Compacts once the conversation reaches 90% of the budget; a budget below the model default saves cache and input cost.',
+        'budget.hint': 'Compacts once the projected next-request occupancy reaches 90% of the budget; a budget below the model default compacts earlier and reduces later request context and input. DSH\'s own threshold can also trigger first.',
         'budget.above': 'above the model default {window}',
         'reset.label': 'Reset each turn',
         'reset.title': 'Drop the previous turn before each new one; the model sees only the system prompt and the current message, with no reset notice. The context budget still applies inside a turn.',
@@ -66,12 +70,13 @@ window.__ModuleLoader__.load({
         'status.pillPrefix': 'Limit',
         'status.tooltip': 'Session context limit {limit} · compacts at {trigger} · reset each turn: {reset}',
         'failed': 'Could not save: {message}',
+        'failed.short': 'Could not save',
       },
     }
 
     const STEPS = [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]
 
-    /** Reads retry while the Host half is still coming up; ~8s covers a storage open. */
+    /** Reads retry while the Host half is still coming up; the backoff covers a slow storage open. */
     const READ_RETRY_LIMIT = 8
 
     function labelOf(tokens) {
@@ -181,11 +186,9 @@ window.__ModuleLoader__.load({
         background: TOKEN('--dsw-alias-state-business-primary', '#4176e6'),
       },
       statusSep: { opacity: 0.45, margin: '0 1px' },
-      panelSection: {
-        marginTop: 10, paddingTop: 8,
-        borderTopWidth: 1, borderTopStyle: 'solid',
-        borderTopColor: TOKEN('--dsw-alias-border-l1', 'rgba(128,128,128,.18)'),
-        color: TOKEN('--dsw-alias-label-secondary', 'inherit'),
+      error: {
+        maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+        fontSize: 12, color: TOKEN('--dsw-alias-state-error-primary', '#c62828'),
       },
       panelTitle: {
         margin: '0 0 2px', fontSize: 11, fontWeight: 400, lineHeight: '18px',
@@ -214,14 +217,6 @@ window.__ModuleLoader__.load({
       '[data-dsh-loop-range]::-moz-range-thumb{width:18px;height:18px;border:1.5px solid var(--dsw-alias-state-business-primary,#4176e6);',
       'border-radius:50%;background:var(--dsw-alias-bg-layer-2,#fff);box-shadow:0 1px 4px rgba(0,0,0,.2);cursor:grab}',
     ].join('\n')
-
-    function mountRangeStyle() {
-      if (typeof document === 'undefined' || document.getElementById('dsh-loop-range-style') !== null) return
-      const style = document.createElement('style')
-      style.id = 'dsh-loop-range-style'
-      style.textContent = RANGE_CSS
-      document.head.appendChild(style)
-    }
 
     function Chip({ set, label, title, disabled, onOpen, onClear, clearLabel }) {
       const open = () => { if (!disabled) onOpen() }
@@ -287,36 +282,62 @@ window.__ModuleLoader__.load({
       return firstFitting < 0 ? STEPS.length - 1 : firstFitting
     }
 
-    function BudgetPopover({ anchor, settings, t, onPick, onClear, onClose }) {
-      const [index, setIndex] = React.useState(() => initialStepIndex(settings))
+    /**
+     * Position a fixed popover against its anchor and dismiss it on Escape or an
+     * outside pointer. Placement flips when the preferred side lacks room, and the
+     * listeners are installed only while the popover is open.
+     */
+    function useAnchoredPopover(anchor, placement, onClose, estimatedWidth) {
       const ref = React.useRef(null)
       const [position, setPosition] = React.useState({ left: -9999, top: -9999 })
+      const closeRef = React.useRef(onClose)
+      React.useLayoutEffect(() => { closeRef.current = onClose })
 
       React.useLayoutEffect(() => {
-        mountRangeStyle()
         const place = () => {
           const rect = anchor.current && anchor.current.getBoundingClientRect()
           if (!rect) return
-          const width = ref.current ? ref.current.offsetWidth : 316
+          const width = ref.current ? ref.current.offsetWidth : estimatedWidth
+          const height = ref.current ? ref.current.offsetHeight : 0
+          let top = placement === 'above' ? rect.top - height - 6 : rect.bottom + 6
+          if (placement === 'above' && top < 8) top = rect.bottom + 6
+          if (placement === 'below' && top + height > window.innerHeight - 8) top = rect.top - height - 6
           setPosition({
             left: Math.max(8, Math.min(window.innerWidth - width - 8, rect.right - width)),
-            top: rect.bottom + 6,
+            top: Math.max(8, Math.min(window.innerHeight - height - 8, top)),
           })
         }
         place()
+        // A document portal may attach its layer just after the child commits;
+        // re-measure once on the next frame so an above-anchored popover uses its
+        // real height instead of the initial estimate.
+        const frame = window.requestAnimationFrame(place)
         const onPointer = event => {
           const inside = ref.current && ref.current.contains(event.target)
           const onAnchor = anchor.current && anchor.current.contains(event.target)
-          if (!inside && !onAnchor) onClose()
+          if (!inside && !onAnchor) closeRef.current()
         }
-        const onKey = event => { if (event.key === 'Escape') onClose() }
+        const onKey = event => { if (event.key === 'Escape') closeRef.current() }
         document.addEventListener('pointerdown', onPointer)
         document.addEventListener('keydown', onKey)
+        window.addEventListener('resize', place)
+        window.addEventListener('scroll', place, true)
         return () => {
+          window.cancelAnimationFrame(frame)
           document.removeEventListener('pointerdown', onPointer)
           document.removeEventListener('keydown', onKey)
+          window.removeEventListener('resize', place)
+          window.removeEventListener('scroll', place, true)
         }
-      }, [])
+      }, [anchor, estimatedWidth, placement])
+
+      return { ref, style: position }
+    }
+
+    function BudgetPopover({ anchor, settings, t, onPick, onClear, onClose, useDocumentPortal }) {
+      const [index, setIndex] = React.useState(() => initialStepIndex(settings))
+      const { ref, style: position } = useAnchoredPopover(anchor, 'below', onClose, 316)
+      const Portal = useDocumentPortal()
 
       const tokens = STEPS[index] * 1000
       const modelWindow = settings ? settings.contextWindow : null
@@ -330,39 +351,46 @@ window.__ModuleLoader__.load({
       // thumb radius on both sides so the thumb center tracks the fill end.
       const percent = (index / (STEPS.length - 1)) * 100
 
-      return h('div', { ref, role: 'dialog', 'aria-label': t('budget.title'), style: { ...styles.popover, ...position } },
-        h('p', { style: styles.title }, t('budget.title')),
-        h('p', { style: styles.sub }, note),
-        h('div', { style: styles.value }, h('span', null, labelOf(tokens))),
-        h('div', { style: styles.track },
-          h('div', { style: styles.rail }),
-          h('div', { style: { ...styles.fill, width: `calc((100% - 18px) * ${percent / 100})` } }),
-          h('input', {
-            type: 'range', min: 0, max: STEPS.length - 1, step: 1, value: index,
-            'data-dsh-loop-range': '', 'aria-valuetext': labelOf(tokens), style: styles.range,
-            // Every step change commits at once, the way the host's own controls do;
-            // a drag therefore saves as it passes each stop instead of on release.
-            onChange: event => {
-              const next = Number(event.target.value)
-              setIndex(next)
-              onPick(STEPS[next] * 1000)
-            },
-          })),
-        h('div', { style: styles.ticks },
-          h('span', null, '100K'), h('span', null, '300K'), h('span', null, '500K'), h('span', null, '700K'), h('span', null, '1M')),
-        h('p', { style: { ...styles.sub, margin: '0 0 8px' } }, t('budget.hint')),
-        h('div', { style: styles.footer },
-          h('button', { type: 'button', style: styles.link, onClick: onClear }, t('budget.clear')),
-          h('button', { type: 'button', style: styles.link, onClick: onClose }, 'OK')))
+      return h(Portal, null,
+        h('div', { ref, role: 'dialog', 'aria-label': t('budget.title'), style: { ...styles.popover, ...position } },
+          // Pseudo-elements cannot be styled inline; the style element lives with
+          // the popover and disappears when the popover unmounts.
+          h('style', null, RANGE_CSS),
+          h('p', { style: styles.title }, t('budget.title')),
+          h('p', { style: styles.sub }, note),
+          h('div', { style: styles.value }, h('span', null, labelOf(tokens))),
+          h('div', { style: styles.track },
+            h('div', { style: styles.rail }),
+            h('div', { style: { ...styles.fill, width: `calc((100% - 18px) * ${percent / 100})` } }),
+            h('input', {
+              type: 'range', min: 0, max: STEPS.length - 1, step: 1, value: index,
+              'data-dsh-loop-range': '', 'aria-valuetext': labelOf(tokens), style: styles.range,
+              // Every step change commits at once, the way the host's own controls do;
+              // a drag therefore saves as it passes each stop instead of on release.
+              onChange: event => {
+                const next = Number(event.target.value)
+                setIndex(next)
+                onPick(STEPS[next] * 1000)
+              },
+            })),
+          h('div', { style: styles.ticks },
+            h('span', null, '100K'), h('span', null, '300K'), h('span', null, '500K'), h('span', null, '700K'), h('span', null, '1M')),
+          h('p', { style: { ...styles.sub, margin: '0 0 8px' } }, t('budget.hint')),
+          h('div', { style: styles.footer },
+            h('button', { type: 'button', style: styles.link, onClick: onClear }, t('budget.clear')),
+            h('button', { type: 'button', style: styles.link, onClick: onClose }, 'OK'))))
     }
 
     /** The two controls, one New Session row occurrence. */
-    function ContextControls({ sessionId, t, run, reportFailure }) {
+    function ContextControls({ sessionId, t, run, useDocumentPortal }) {
       const [settings, setSettings] = React.useState(undefined)
       const [open, setOpen] = React.useState(false)
       const [busy, setBusy] = React.useState(false)
+      const [error, setError] = React.useState(null)
       const anchor = React.useRef(null)
       const retryTimer = React.useRef(null)
+      const busyRef = React.useRef(false)
+      const pendingRef = React.useRef(null)
       // Responses are keyed to the Session they were read for. A slot occurrence can
       // be rebound to another Session without remounting, so an older read must not
       // paint its settings (including a previous Session's reset checkbox) over the
@@ -400,6 +428,8 @@ window.__ModuleLoader__.load({
         // Do not show the previous Session's values while this one is being read.
         setSettings(undefined)
         setOpen(false)
+        setError(null)
+        pendingRef.current = null
         void refresh(0, token)
         return () => {
           requestSeq.current += 1
@@ -409,19 +439,39 @@ window.__ModuleLoader__.load({
       }, [refresh, sessionId])
 
       const apply = React.useCallback(async change => {
-        if (busy) return
-        const token = requestSeq.current
+        // Slider drags fire faster than a save round-trip. Serialize the writes and
+        // remember only the latest pending change so the stored budget always ends
+        // at the value the control now shows.
+        if (busyRef.current) {
+          pendingRef.current = change
+          return
+        }
+        busyRef.current = true
         setBusy(true)
+        setError(null)
+        let next = change
         try {
-          const view = await run('write', change)
-          if (token === requestSeq.current) setSettings(view)
-        } catch (error) {
-          console.error('[dsh-loop] context controls could not save settings:', error)
-          if (reportFailure) reportFailure(t('failed', { message: error instanceof Error ? error.message : String(error) }))
+          while (next !== null) {
+            const token = requestSeq.current
+            try {
+              const view = await run('write', next)
+              if (token === requestSeq.current) setSettings(view)
+            } catch (error) {
+              console.error('[dsh-loop] context controls could not save settings:', error)
+              pendingRef.current = null
+              if (token === requestSeq.current) {
+                setError(t('failed', { message: error instanceof Error ? error.message : String(error) }))
+              }
+              break
+            }
+            next = pendingRef.current
+            pendingRef.current = null
+          }
         } finally {
+          busyRef.current = false
           setBusy(false)
         }
-      }, [busy, reportFailure, run, t])
+      }, [run, t])
 
       // `undefined` is "not read yet": render nothing but stay mounted so the retry
       // in flight can still land; `null` is "the Host is not there", also nothing.
@@ -448,10 +498,13 @@ window.__ModuleLoader__.load({
             label: t('reset.label'),
             title: t('reset.title'),
             onChange: next => { void apply({ reset: next }) },
-          })),
+          }),
+          error === null
+            ? null
+            : h('span', { role: 'alert', title: error, style: styles.error }, t('failed.short'))),
         open
           ? h(BudgetPopover, {
-              anchor, settings, t,
+              anchor, settings, t, useDocumentPortal,
               onPick: tokens => { void apply({ budgetTokens: tokens }) },
               onClear: () => { setOpen(false); void apply({ budgetTokens: null }) },
               onClose: () => setOpen(false),
@@ -459,15 +512,60 @@ window.__ModuleLoader__.load({
           : null)
     }
 
+    /** One summary of the effective limits, shared by the pill and its popover. */
+    function limitSummary(settings, t) {
+      const budget = settings.budgetTokens
+      const reset = settings.reset === true
+      const limitText = budget === null
+        ? (settings.contextWindow === null
+            ? t('status.default')
+            : `${t('status.default')} (${labelOf(settings.contextWindow)})`)
+        : labelOf(budget)
+      const triggerText = settings.triggerTokens === null ? '—' : labelOf(settings.triggerTokens)
+      const resetText = reset ? t('status.on') : t('status.off')
+      return {
+        budget,
+        reset,
+        limitText,
+        triggerText,
+        resetText,
+        tooltip: t('status.tooltip', { limit: limitText, trigger: triggerText, reset: resetText }),
+      }
+    }
+
+    /** The session-limits popover, opened from the composer dock pill. */
+    function LimitsPopover({ anchor, settings, t, onClose, useDocumentPortal }) {
+      const { ref, style: position } = useAnchoredPopover(anchor, 'above', onClose, 250)
+      const summary = limitSummary(settings, t)
+      const Portal = useDocumentPortal()
+      return h(Portal, null,
+        h('div', {
+          ref, role: 'dialog', 'aria-label': t('status.title'),
+          style: { ...styles.popover, width: 250, padding: '12px 14px', ...position },
+        },
+        h('div', { style: styles.panelTitle }, t('status.title')),
+        h('dl', { style: styles.panelRows },
+          h('div', { style: styles.panelRow },
+            h('dt', { style: styles.panelLabel }, t('status.limit')),
+            h('dd', { style: styles.panelValue }, summary.limitText)),
+          h('div', { style: styles.panelRow },
+            h('dt', { style: styles.panelLabel }, t('status.trigger')),
+            h('dd', { style: styles.panelValue }, summary.triggerText)),
+          h('div', { style: styles.panelRow },
+            h('dt', { style: styles.panelLabel }, t('reset.label')),
+            h('dd', { style: styles.panelValue }, summary.resetText)))))
+    }
+
     /**
-     * A reading in the composer's statistics dock plus a section injected into the
-     * host's context-usage panel. The host's ContextMeter has no extension slot, so
-     * the section is a portal into the panel element it creates on open; the pill
-     * alone still makes the configured limit visible when the panel is closed.
+     * A reading in the composer's statistics dock. The pill shows the configured
+     * limit at a glance and opens a plugin-owned popover with the full breakdown;
+     * the host's ContextMeter dialog has no extension slot, so this plugin keeps
+     * its details on its own slot surface instead of reaching into that dialog.
      */
-    function SessionContextBadge({ sessionId, t, run }) {
+    function SessionContextBadge({ sessionId, t, run, useDocumentPortal }) {
       const [settings, setSettings] = React.useState(undefined)
-      const [panelEl, setPanelEl] = React.useState(null)
+      const [open, setOpen] = React.useState(false)
+      const anchor = React.useRef(null)
 
       // Read on mount, on focus, and slowly while visible so a `/context` command
       // run inside the conversation updates the reading without a remount.
@@ -475,6 +573,7 @@ window.__ModuleLoader__.load({
         let active = true
         let reading = false
         setSettings(undefined)
+        setOpen(false)
         const read = async () => {
           if (!active || reading) return
           reading = true
@@ -502,91 +601,51 @@ window.__ModuleLoader__.load({
         }
       }, [run, sessionId])
 
-      // The context panel is a portal owned by the conversation package. Its
-      // position-anchor name (`--dsh-context-…`) is the stable marker that tells it
-      // apart from the statistics pills' `--dsh-stat-…` dialogs.
+      // If the settings disappear (cleared elsewhere), close a popover that was
+      // opened for them; otherwise it would reappear when limits return later.
       React.useEffect(() => {
-        if (typeof document === 'undefined' || document.body === null) return
-        const find = () => {
-          let found = null
-          for (const dialog of document.querySelectorAll('[role="dialog"]')) {
-            if ((dialog.getAttribute('style') || '').includes('--dsh-context-')) {
-              found = dialog
-              break
-            }
-          }
-          setPanelEl(previous => (previous === found ? previous : found))
+        if (settings !== undefined && (settings === null || (settings.budgetTokens === null && settings.reset !== true))) {
+          setOpen(false)
         }
-        find()
-        // Streaming chat updates mutate the subtree constantly; coalesce scans to
-        // one per frame instead of walking the dialog list on every token.
-        let frame = 0
-        const schedule = () => {
-          if (frame !== 0) return
-          frame = window.requestAnimationFrame(() => {
-            frame = 0
-            find()
-          })
-        }
-        const observer = new MutationObserver(schedule)
-        observer.observe(document.body, { childList: true, subtree: true })
-        return () => {
-          observer.disconnect()
-          if (frame !== 0) window.cancelAnimationFrame(frame)
-        }
-      }, [])
+      }, [settings])
 
       if (settings === undefined || settings === null) return null
-      const budget = settings.budgetTokens
-      const reset = settings.reset === true
-      const limitText = budget === null
-        ? (settings.contextWindow === null
-            ? t('status.default')
-            : `${t('status.default')} (${labelOf(settings.contextWindow)})`)
-        : labelOf(budget)
-      const triggerText = settings.triggerTokens === null ? '—' : labelOf(settings.triggerTokens)
-      const resetText = reset ? t('status.on') : t('status.off')
-      const tooltip = t('status.tooltip', { limit: limitText, trigger: triggerText, reset: resetText })
+      const summary = limitSummary(settings, t)
+      // Keep default sessions uncluttered: a session with neither a budget nor a
+      // reset has no badge, and the hero controls show the model defaults.
+      if (summary.budget === null && !summary.reset) return null
 
-      // Keep default sessions uncluttered; the panel section still reports
-      // "model default" when the user opens the host's context panel.
-      const pill = budget === null && !reset
-        ? null
-        : h('span', {
-            'data-dsh-loop-context-badge': '',
-            title: tooltip,
-            style: styles.statusPill,
+      return React.createElement(React.Fragment, null,
+        h('button', {
+          ref: anchor,
+          type: 'button',
+          'data-dsh-loop-context-badge': '',
+          title: summary.tooltip,
+          'aria-haspopup': 'dialog',
+          'aria-expanded': open,
+          style: {
+            ...styles.statusPill, cursor: 'pointer', border: 0,
+            background: 'transparent', appearance: 'none', WebkitAppearance: 'none',
           },
-          budget === null ? null : h('span', { style: styles.statusDot, 'aria-hidden': true }),
-          h('span', null, `${t('status.pillPrefix')} ${limitText}`),
-          reset
-            ? h(React.Fragment, null,
-                h('span', { style: styles.statusSep, 'aria-hidden': true }, '·'),
-                h('span', null, t('reset.label')))
-            : null)
-
-      const section = panelEl === null
-        ? null
-        : ReactDOM.createPortal(
-            h('div', { 'data-dsh-loop-context-section': '', style: styles.panelSection },
-              h('div', { style: styles.panelTitle }, t('status.title')),
-              h('dl', { style: styles.panelRows },
-                h('div', { style: styles.panelRow },
-                  h('dt', { style: styles.panelLabel }, t('status.limit')),
-                  h('dd', { style: styles.panelValue }, limitText)),
-                h('div', { style: styles.panelRow },
-                  h('dt', { style: styles.panelLabel }, t('status.trigger')),
-                  h('dd', { style: styles.panelValue }, triggerText)),
-                h('div', { style: styles.panelRow },
-                  h('dt', { style: styles.panelLabel }, t('reset.label')),
-                  h('dd', { style: styles.panelValue }, resetText)))),
-            panelEl)
-
-      return React.createElement(React.Fragment, null, pill, section)
+          onClick: () => setOpen(value => !value),
+        },
+        summary.budget === null ? null : h('span', { style: styles.statusDot, 'aria-hidden': true }),
+        h('span', null, `${t('status.pillPrefix')} ${summary.limitText}`),
+        summary.reset
+          ? h(React.Fragment, null,
+              h('span', { style: styles.statusSep, 'aria-hidden': true }, '·'),
+              h('span', null, t('reset.label')))
+          : null),
+        open
+          ? h(LimitsPopover, {
+              anchor, settings, t, useDocumentPortal,
+              onClose: () => setOpen(false),
+            })
+          : null)
     }
 
     /** One session-bound runner shared by the hero controls and the dock reading. */
-    function createRunner(sessionId, ctx) {
+    function createRunner(sessionId) {
       return async (op, change) => {
         if (op === 'read') {
           const response = await fetch(`${ROUTE}?sessionId=${encodeURIComponent(sessionId)}`, {
@@ -613,10 +672,7 @@ window.__ModuleLoader__.load({
 
     function apply(ctx) {
       ctx.effect(() => ctx.locale.register(NS, COPY), 'dsh-loop: dictionaries')
-      const injectRunner = sessionId => ({
-        run: createRunner(sessionId, ctx),
-        reportFailure: (message) => { ctx.logger.warn(`dsh-loop: ${message}`) },
-      })
+      const injectRunner = sessionId => ({ run: createRunner(sessionId) })
       ctx.slots.inject('conversation.hero.options', () => ctx.slots.register({
         name: 'conversation.hero.options',
         id: 'dsh-loop-context',

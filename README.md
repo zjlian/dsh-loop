@@ -101,7 +101,7 @@ Claude Code 没有 `/loop list/stop` 子命令，所以本插件把它们放在�
 
 两者相互独立：只选长度、只勾重置、都选、都不选都可以。都选时**回合内**到达预算仍走 DSH 原生摘要压缩（保证本轮任务靠谱完成），**回合之间**则直接清零。
 
-在会话内可以直接查看当前限制：底部统计行在设置了预算或重置时显示 `上限 100K`（或 `上限 模型默认`）胶囊；点击“上下文已用”打开的面板里还会显示一个“会话限制”板块，列出上下文上限、压缩触发阈值和每轮重置状态。
+在会话内可以直接查看当前限制：底部统计行在设置了预算或重置时显示 `上限 100K`（或 `上限 模型默认`）胶囊；点击该胶囊会打开插件自己的“会话限制”浮层，列出上下文上限、压缩触发阈值和每轮重置状态。没有保存过限制的默认会话不显示这个胶囊。
 
 设置按会话保存在插件的 storage domain（`dsh_loop`），Host 重启后保留；不写入普通会话消息，只在使用重置时写入一个**内容为空的 developer 替换节点**（`surfaceOp: replace`）。DSH 对空 developer 消息不产生模型输入，因此模型不会知道发生过重置，也就不会被诱导去磁盘上搜索旧会话历史。对话界面仍保留上一轮（人类可见的 append-origin 历史不受替换影响）。
 
@@ -113,16 +113,16 @@ Claude Code 没有 `/loop list/stop` 子命令，所以本插件把它们放在�
 
 ```text
  /context                     查看当前设置
-/context budget 300K         设置预算（100K … 1M，或 off 恢复默认）
+/context budget 300K         设置预算（100K … 1M 的十挡位写法，也可写任意正整数 token 数；off 恢复默认）
 /context reset on            开启每轮重置（off 关闭）
  /context --json             机器可读输出，供 UI 使用
 ```
 
-预算的触发点是预算的 90%：判断时使用 DSH token meter 对**下一次请求**的预测占用（与右侧上下文胶囊显示的数值一致），而不是只看到上一次请求的 provider 样本，因此当前回合新增工具结果后也能及时触发。到达阈值后调用 DSH 自己的 `compactRegion` 做摘要压缩，比模型窗口的默认阈值更早。压缩器从 Agent 实际使用的 preset 组解析（`agentPresets.serviceFor(agent, 'compaction')`），不是从根插件上下文取。它不会缩小模型实际能接受的窗口；单条超大的工具结果仍可能超过预算，由 DSH 的溢出恢复兜底。
+预算的触发点是预算的 90%：判断时使用 DSH token meter 的 `measure(session, header).totalTokens` 对**下一次请求**做完整计价（model switch 时传入即将生效的 header），而不是只看到上一次请求的 provider 样本，因此当前回合新增工具结果后也能及时触发。右侧上下文胶囊显示的是投影占用，正常请求下与这个值接近，但不是同一个字段。到达阈值后调用 DSH 自己的 `compactRegion` 做摘要压缩，比模型窗口的默认阈值更早；压缩区间与 DSH 自动压缩一致：未读的工具结果、其调用消息以及尾部 checkpoint 留在新的摘要之后，不会把当前步骤刚拿到的工具输出概括掉。压缩器从 Agent 实际使用的 preset 组解析（`agentPresets.serviceFor(agent, 'compaction')`），不是从根插件上下文取。它不会缩小模型实际能接受的窗口；单条超大的工具结果仍可能超过预算，由 DSH 的溢出恢复兜底。
 
 ## 30 天过期
 
-插件加载时、以及每次创建/更新循环后会重算最近过期时间；到期任务用 `schedule.edit(action: "delete")` 删除。DSH `schedule` 本身没有过期字段，这个生命周期由插件维护；Host 进程需在运行才能执行清理。
+插件加载时、以及任何 `schedule/changed` 之后（包括本插件之外的 Schedule 面板或其他会话写入）都会重算最近过期时间；到期任务用 `schedule.edit(action: "delete")` 删除。DSH `schedule` 本身没有过期字段，这个生命周期由插件维护；Host 进程需在运行才能执行清理。
 
 ## 安装
 
@@ -137,7 +137,7 @@ plugin_manager install_bundle target="<absolute path to dsh-loop>"
 
 ## 兼容性
 
-`engines.dsh` 声明为 `>=0.3.0-rc.4`，不锁定具体发布版本。插件只依赖 DSH 的公共 Host 扩展点（`commands`、`schedule`、`tools`、`storageDomain`、`tokenMeter`、`compaction` 和 Agent 的 `followup`），不导入 DSH 内部包；如果未来的 DSH 破坏了这些插件 API，再按升级指南适配。
+`engines.dsh` 声明为 `^0.4.1-alpha.1`（以当前运行版本为下限），不锁定具体发布版本。插件依赖 DSH 0.4.x 的公共 Host 扩展点（`commands`、`schedule`、`tools`、`storageDomain`、`tokenMeter`）、Agent 的 `followup`，以及通过 `agentPresets.serviceFor(agent, 'compaction')` 解析的 preset 压缩器；`webServer` 与 `agentPresets` 按可选服务读取，缺失时控件或预算压缩会降级。不导入 DSH 内部包；如果未来的 DSH 破坏了这些插件 API，再按升级指南适配。
 
 ## 与 Claude Code 的边界
 
@@ -149,6 +149,7 @@ plugin_manager install_bundle target="<absolute path to dsh-loop>"
 - **Skill 工具名**：DSH 的对应工具是小写 `skill`，但提示词保留 Claude 的 “Skill tool” 概念描述。
 - **`ScheduleWakeup` 工具描述里的缓存说明**：保留 Claude Code 默认 5 分钟 TTL 的延迟建议；DSH 底层模型缓存策略不必与 Anthropic 相同，延迟档位仍按 Claude 语义执行。
 - **`noop` 的终端折叠**：`noop` 必填且已进入协议，DSH 当前聊天视图没有 Claude Code 的连续 noop tick 折叠渲染；静默巡检的消息仍可能各自可见。
+- **`reason` 的遥测与展示**：`reason` 按 Claude 契约做必填校验，但 DSH 当前没有对应的遥测或用户可见展示面，因此只参与输入校验，不会单独显示给用户。
 - **固定 cron 的 jitter/精确触发**：由 DSH `schedule` 服务负责，和 Claude Code 的内部调度器不会逐毫秒一致。
 
 除上述 DSH 能力缺口外，CLI 输入、模式选择、立即执行、续约工具、默认提示词和过期语义均按 Claude Code 对齐。
@@ -162,7 +163,7 @@ npm run build   # 重新生成 client.js（改 src/client/*.js 后需要）
 npm test
 ```
 
-测试覆盖 Claude 解析与 cron 取整、`loop.md` 查找与截断、固定立即执行/tick 提示、动态初始提示、`ScheduleWakeup` 创建/复用/夹取/停止/校验、`/loops` 管理、旧任务迁移和 30 天过期，以及上下文组件的预算解析、`/context` 命令、表面区间选择（工具调用配对平衡）、模型不可见的空 developer 重置替换与幂等、旧可见标记的清理、按下一次请求预测成本触发预算、从 preset 组解析压缩器、storage domain 卸载等待和遗留 domain 自愈。
+测试覆盖 Claude 解析与 cron 取整、`loop.md` 查找与截断及动态工作目录、固定立即执行/tick 提示、首次投递失败或 `schedule.run` 返回 `schedule_execution_pending`/`schedule_not_found` 时保留完整提示词、动态初始提示、`ScheduleWakeup` 创建/复用/夹取/停止/校验、子代理会话拦截、`/loops` 管理、旧任务迁移、30 天过期和 `schedule/changed` 续期监听，以及上下文组件的预算解析、`/context` 命令、表面区间选择（工具调用配对平衡、保留未读工具结果与尾部 checkpoint、读取 `readEvents` 快照）、模型不可见的空 developer 重置替换（保留系统提示更新）与幂等、旧可见标记的清理、按下一次请求预测成本并带切换后模型 header 触发预算、从 preset 组解析压缩器、owner-only 路由与 JSON content-type、会话删除后的设置清理、storage domain 卸载等待和遗留 domain 自愈。另有测试校验 `client.js` 与客户端片段的新鲜度。
 
 浏览器半边是纯 JS 片段（`src/client/*.js`）由 `scripts/build-client.mjs` 拼成 Module Loader 格式的 `client.js`，不依赖打包器；React 从页面的模块表取得。
 

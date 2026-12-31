@@ -20,6 +20,7 @@ function createHarness({ open, stale } = {}) {
   const events = [];
   const tables = new Map();
   const routes = [];
+  const listeners = new Map();
   let openCalls = 0;
   let routeDisposed = false;
 
@@ -75,9 +76,12 @@ function createHarness({ open, stale } = {}) {
         return () => {};
       },
     },
-    on(event) {
+    on(event, listener) {
       events.push(`on:${event}`);
-      return () => {};
+      const set = listeners.get(event) ?? new Set();
+      set.add(listener);
+      listeners.set(event, set);
+      return () => { set.delete(listener); };
     },
   };
 
@@ -86,6 +90,7 @@ function createHarness({ open, stale } = {}) {
     events,
     tables,
     routes,
+    listeners,
     cleanups,
     openCalls: () => openCalls,
     routeDisposed: () => routeDisposed,
@@ -202,4 +207,52 @@ test('the route reports a required owner and read settings through to the view',
   assert.equal(JSON.parse(owner.payload).reset, true);
 
   await harness.cleanups.at(-1)();
+});
+
+test('the write route requires a JSON content type', async () => {
+  const harness = createHarness({
+    open: async () => ({
+      table: () => new Map(),
+      async close() {},
+    }),
+  });
+  apply(harness.ctx);
+  await new Promise(resolve => setTimeout(resolve, 10));
+
+  const response = await callRoute(harness.routes[0], {
+    method: 'POST',
+    url: '/__dsh_loop/context',
+    body: JSON.stringify({ sessionId: 'session-1', budgetTokens: 100_000 }),
+  });
+  assert.equal(response.statusCode, 415);
+  assert.match(JSON.parse(response.payload).error.message, /Content-Type must be application\/json/);
+  await harness.cleanups.at(-1)();
+});
+
+test('permanent session deletion removes its stored context settings', async () => {
+  const rows = new Map([
+    ['session-1', { budgetTokens: 100_000 }],
+    ['session-2', { reset: true }],
+  ]);
+  const harness = createHarness({
+    open: async () => ({
+      table: () => ({
+        get: key => rows.get(key),
+        put: async (key, value) => { rows.set(key, value); },
+        delete: async key => { rows.delete(key); },
+      }),
+      async close() {},
+    }),
+  });
+  apply(harness.ctx);
+  await new Promise(resolve => setTimeout(resolve, 10));
+
+  const listeners = harness.listeners.get('workspace/session-deleted');
+  assert.equal(listeners?.size, 1);
+  await [...listeners][0]({ sessionIds: ['session-1', 'already-gone'] });
+  assert.equal(rows.has('session-1'), false);
+  assert.equal(rows.has('session-2'), true, 'other sessions keep their settings');
+
+  await harness.cleanups.at(-1)();
+  assert.equal(listeners.size, 0);
 });

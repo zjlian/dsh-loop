@@ -10,13 +10,15 @@ import {
   parseBudget,
   parseToggle,
 } from '../src/context-policy.js';
-import { selectAnsweredSpan, selectResetSpan } from '../src/context-surface.js';
+import { readSurfaceEvents, selectAnsweredSpan, selectResetSpan, selectResetSpans } from '../src/context-surface.js';
 import {
   RESET_SOURCE_KIND,
-  appendResetMarker,
+  appendResetMarkers,
   compactToBudget,
+  measureBudgetUsage,
   parseContextCommand,
   resolveCompaction,
+  resolveRequestHeader,
   settingsView,
 } from '../src/context.js';
 
@@ -58,6 +60,7 @@ function makeSession(surface, { replaceGeneration = 0, assistantDerivable = () =
   const session = {
     surface: { nodes: seqs, replaceGeneration },
     eventAt: seq => bySeq.get(seq),
+    readEvents: async () => [...bySeq.values()].sort((left, right) => left.seq - right.seq),
     deriveEventMessage: event => {
       if (event.type !== 'assistant/message') return null;
       return assistantDerivable(event) ? event.data.message : null;
@@ -90,8 +93,12 @@ function makeSession(surface, { replaceGeneration = 0, assistantDerivable = () =
       if (options?.surfaceOp?.op === 'replace') {
         const current = session.surface.nodes;
         const start = current.indexOf(options.surfaceOp.startSeq);
+        const end = current.indexOf(options.surfaceOp.endSeq);
         const kept = current.slice(0, start);
-        session.surface = { nodes: [...kept, seq], replaceGeneration: replaceGeneration + 1 };
+        session.surface = {
+          nodes: [...kept, seq, ...current.slice(end + 1)],
+          replaceGeneration: session.surface.replaceGeneration + 1,
+        };
       }
       return event;
     },
@@ -104,7 +111,8 @@ test('budget steps are the ten expected sizes and labels', () => {
   assert.equal(BUDGET_STEPS[0], 100_000);
   assert.equal(BUDGET_STEPS[9], 1_000_000);
   assert.equal(budgetLabel(300_000), '300K');
-  assert.equal(budgetLabel(1_000_000), '1000K');
+  assert.equal(budgetLabel(1_000_000), '1M');
+  assert.equal(budgetLabel(1_500_000), '1.5M');
 });
 
 test('parseBudget accepts step spellings, raw token counts, and clear words', () => {
@@ -152,6 +160,7 @@ test('parseContextCommand covers show, help, set, clear, and the json flag', () 
   assert.equal(parseContextCommand('help').kind, 'help');
   assert.deepEqual(parseContextCommand('budget 300K'), { kind: 'set', json: false, change: { budgetTokens: 300_000 } });
   assert.deepEqual(parseContextCommand('budget off'), { kind: 'set', json: false, change: { budgetTokens: null } });
+  assert.throws(() => parseContextCommand('budget'), /Budget value is required/);
   assert.deepEqual(parseContextCommand('reset on'), { kind: 'set', json: false, change: { reset: true } });
   assert.deepEqual(parseContextCommand('off'), { kind: 'set', json: false, change: { budgetTokens: null, reset: null } });
   assert.throws(() => parseContextCommand('bogus'), /Usage/);
@@ -246,6 +255,51 @@ test('resolveCompaction reads the agent preset service before falling back to th
   assert.equal(resolveCompaction(fallback, agent), rootService);
 });
 
+test('resolveRequestHeader prices a model switch with the captured selection', () => {
+  const previous = {
+    config: { provider: 'p1', model: 'm1', maxTokens: 100, reasoningEffort: 'high' },
+    adapterDefaults: { maxTokens: true },
+  };
+  const session = { requestHeader: () => previous };
+  const switched = resolveRequestHeader(session, { provider: 'p2', model: 'm2' });
+  assert.equal(switched.config.provider, 'p2');
+  assert.equal(switched.config.model, 'm2');
+  assert.equal('reasoningEffort' in switched.config, false);
+  assert.equal('maxTokens' in switched.config, false);
+  assert.equal('adapterDefaults' in switched, false);
+  // Keeping the same route leaves the session's durable header untouched.
+  assert.equal(resolveRequestHeader(session, { provider: 'p1', model: 'm1', reasoningEffort: 'low' }), previous);
+  assert.equal(resolveRequestHeader(session, undefined), previous);
+});
+
+test('measureBudgetUsage prefers the projected request cost and falls back to provider pressure', () => {
+  let headerSeen;
+  const projected = {
+    tokenMeter: {
+      measure: (_session, header) => { headerSeen = header; return { totalTokens: 95_000 }; },
+      contextPressure: () => { throw new Error('should not be needed'); },
+    },
+  };
+  assert.equal(measureBudgetUsage(projected, { session: {} }, 'proposed'), 95_000);
+  assert.equal(headerSeen, 'proposed');
+
+  const fallback = {
+    tokenMeter: {
+      measure: () => { throw new Error('measure unavailable'); },
+      contextPressure: () => ({ pressureTokens: 70_000 }),
+    },
+  };
+  assert.equal(measureBudgetUsage(fallback, { session: {} }), 70_000);
+
+  const unavailable = {
+    tokenMeter: {
+      measure: () => { throw new Error('measure unavailable'); },
+      contextPressure: () => { throw new Error('pressure unavailable'); },
+    },
+  };
+  assert.equal(measureBudgetUsage(unavailable, { session: {} }), undefined);
+});
+
 test('selectResetSpan covers everything after the system head', () => {
   const surface = [
     textMessage('system', 'prompt'),
@@ -294,6 +348,40 @@ test('selectAnsweredSpan stops before unread input and checkpoints', () => {
   assert.deepEqual(selectAnsweredSpan(makeSession(surface).session), { start: 1, end: 2, startSeq: 2, endSeq: 3 });
 });
 
+test('selectAnsweredSpan keeps unread tool results and the assistant that called them', () => {
+  const surface = [
+    textMessage('system', 'prompt'),
+    textMessage('user', 'first'),
+    textMessage('assistant', 'reply'),
+    textMessage('user', 'second'),
+    toolCallMessage(['c1']),
+    toolResult('c1'),
+  ];
+  // The user input is answered by the calling assistant message; the unread
+  // assistant call and its tool results stay behind the range.
+  assert.deepEqual(selectAnsweredSpan(makeSession(surface).session), { start: 1, end: 3, startSeq: 2, endSeq: 4 });
+});
+
+test('selectAnsweredSpan never ends at a compaction checkpoint, including before an unread step', () => {
+  const trailing = [
+    textMessage('system', 'prompt'),
+    textMessage('user', 'first'),
+    textMessage('assistant', 'reply'),
+    textMessage('user', 'summary', { source: { kind: 'compaction' } }),
+  ];
+  assert.deepEqual(selectAnsweredSpan(makeSession(trailing).session), { start: 1, end: 2, startSeq: 2, endSeq: 3 });
+
+  const beforeUnread = [
+    textMessage('system', 'prompt'),
+    textMessage('user', 'first'),
+    textMessage('assistant', 'reply'),
+    textMessage('user', 'summary', { source: { kind: 'compaction' } }),
+    toolCallMessage(['c1']),
+    toolResult('c1'),
+  ];
+  assert.deepEqual(selectAnsweredSpan(makeSession(beforeUnread).session), { start: 1, end: 2, startSeq: 2, endSeq: 3 });
+});
+
 test('selectAnsweredSpan refuses to cut between a tool call and its result', () => {
   const surface = [
     textMessage('system', 'prompt'),
@@ -304,14 +392,16 @@ test('selectAnsweredSpan refuses to cut between a tool call and its result', () 
   assert.equal(selectAnsweredSpan(makeSession(surface).session), null);
 });
 
-test('appendResetMarker replaces the previous turn with an empty developer node invisible to the model', () => {
+test('appendResetMarkers replaces the previous turn with an empty developer node invisible to the model', () => {
   const surface = [
     textMessage('system', 'prompt'),
     textMessage('user', 'first'),
     textMessage('assistant', 'reply'),
   ];
   const { session, appended } = makeSession(surface);
-  const marker = appendResetMarker(session, { turn: 2, step: 1 });
+  const markers = appendResetMarkers(session, { turn: 2, step: 1 });
+  assert.equal(markers.length, 1);
+  const [marker] = markers;
   assert.equal(marker.startSeq, 2);
   assert.equal(marker.endSeq, 3);
   assert.deepEqual(marker.shadowedSeqs, [2, 3]);
@@ -333,11 +423,12 @@ test('appendResetMarker replaces the previous turn with an empty developer node 
   assert.deepEqual(session.surface.nodes, [1, 4]);
   assert.equal(session.surface.replaceGeneration, 1);
   assert.equal(selectResetSpan(session), null);
+  assert.deepEqual(selectResetSpans(session), []);
 });
 
-test('appendResetMarker writes nothing when there is nothing to reset', () => {
+test('appendResetMarkers writes nothing when there is nothing to reset', () => {
   const { session, appended } = makeSession([textMessage('system', 'prompt')]);
-  assert.equal(appendResetMarker(session, { turn: 1, step: 1 }), null);
+  assert.deepEqual(appendResetMarkers(session, { turn: 1, step: 1 }), []);
   assert.equal(appended.length, 0);
 });
 
@@ -347,10 +438,67 @@ test('a second reset does not replace the reset marker with another copy', () =>
     textMessage('user', 'first'),
     textMessage('assistant', 'reply'),
   ]);
-  appendResetMarker(session, { turn: 2, step: 1 });
-  assert.equal(selectResetSpan(session), null);
-  assert.equal(appendResetMarker(session, { turn: 3, step: 1 }), null);
+  appendResetMarkers(session, { turn: 2, step: 1 });
+  assert.deepEqual(selectResetSpans(session), []);
+  assert.deepEqual(appendResetMarkers(session, { turn: 3, step: 1 }), []);
   assert.equal(appended.length, 1);
+});
+
+test('reset preserves system updates and replaces each surrounding conversation run', () => {
+  const surface = [
+    textMessage('system', 'head'),
+    textMessage('user', 'first'),
+    textMessage('assistant', 'reply'),
+    textMessage('system', 'plan mode reminder'),
+    textMessage('user', 'second'),
+    textMessage('assistant', 'reply 2'),
+  ];
+  const { session, appended } = makeSession(surface);
+  assert.deepEqual(
+    selectResetSpans(session).map(span => [span.startSeq, span.endSeq, span.shadowedSeqs]),
+    [[2, 3, [2, 3]], [5, 6, [5, 6]]],
+  );
+  const markers = appendResetMarkers(session, { turn: 3, step: 1 });
+  assert.equal(markers.length, 2);
+  assert.equal(appended.length, 2);
+  // Both system nodes survive in place; each conversation gap gets an empty
+  // developer replacement that derives no model message.
+  assert.deepEqual(session.surface.nodes, [1, markers[0].seq, 4, markers[1].seq]);
+  assert.equal(session.surface.replaceGeneration, 2);
+  assert.equal(session.eventAt(4).type, 'system/message');
+  assert.equal(session.eventAt(markers[0].seq).data.message.content.length, 0);
+  assert.deepEqual(selectResetSpans(session), []);
+  assert.deepEqual(appendResetMarkers(session, { turn: 4, step: 1 }), []);
+});
+
+test('surface selection and reset can run from the async readEvents snapshot', async () => {
+  const { session, appended } = makeSession([
+    textMessage('system', 'prompt'),
+    textMessage('user', 'first'),
+    textMessage('assistant', 'reply'),
+  ]);
+  const events = await readSurfaceEvents(session);
+  assert.equal(events.size, 3);
+  // Prove the selectors use the supplied snapshot rather than the deprecated
+  // synchronous session.eventAt().
+  session.eventAt = () => { throw new Error('sync eventAt must not be used'); };
+  assert.deepEqual(selectResetSpans(session, events).map(span => span.shadowedSeqs), [[2, 3]]);
+  assert.deepEqual(selectAnsweredSpan(session, events), { start: 1, end: 2, startSeq: 2, endSeq: 3 });
+  const markers = appendResetMarkers(session, { turn: 2, step: 1 }, events);
+  assert.equal(markers.length, 1);
+  assert.equal(appended.length, 1);
+});
+
+test('reset leaves a run split by a system update untouched rather than breaking tool pairing', () => {
+  const surface = [
+    textMessage('system', 'head'),
+    toolCallMessage(['c1']),
+    textMessage('system', 'policy update'),
+    toolResult('c1'),
+  ];
+  const { session } = makeSession(surface);
+  assert.deepEqual(selectResetSpans(session), []);
+  assert.deepEqual(appendResetMarkers(session, { turn: 2, step: 1 }), []);
 });
 
 test('a legacy visible reset marker is replaced by the invisible replacement', () => {
@@ -359,10 +507,10 @@ test('a legacy visible reset marker is replaced by the invisible replacement', (
     textMessage('user', '[dsh-loop] reset', { source: { kind: RESET_SOURCE_KIND } }),
   ];
   const { session, appended } = makeSession(afterReset);
-  assert.notEqual(selectResetSpan(session), null);
-  const marker = appendResetMarker(session, { turn: 2, step: 1 });
+  assert.equal(selectResetSpans(session).length, 1);
+  const [marker] = appendResetMarkers(session, { turn: 2, step: 1 });
   assert.equal(marker.startSeq, 2);
   assert.equal(appended[0].type, 'developer/message');
   assert.deepEqual(appended[0].data.message.content, []);
-  assert.equal(selectResetSpan(session), null);
+  assert.deepEqual(selectResetSpans(session), []);
 });

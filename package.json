@@ -28,11 +28,12 @@
   ],
   "scripts": {
     "build": "node scripts/build-client.mjs",
+    "check:client": "node scripts/build-client.mjs --check",
     "test": "node --test test/*.test.js",
     "prepublishOnly": "npm run build && npm test"
   },
   "engines": {
-    "dsh": ">=0.3.0-rc.4"
+    "dsh": "^0.4.1-alpha.1"
   },
   "dsh": {
     "bundle": {

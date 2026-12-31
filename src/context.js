@@ -5,9 +5,10 @@
  * Settings are plugin-owned rows in a `storageDomain` table keyed by Session
  * id, the sanctioned home for plugin state that is not a Session fact; nothing
  * is appended to the Session log except the surface replacement a reset
- * performs. A `agent/pre-step` listener enforces them: the budget triggers
- * DSH's own summarizing compaction once pressure reaches 90% of it, and the
- * reset policy hides the previous turn before a new one opens at zero cost.
+ * performs. An `agent/pre-step` listener enforces them: the budget triggers
+ * DSH's own summarizing compaction once the projected next-request occupancy
+ * reaches 90% of it, and the reset policy hides the previous turn before a
+ * new one opens at zero cost.
  *
  * Two write surfaces reach the same store: the `/context` command for the
  * composer and the model, and two owner-only HTTP routes for the browser
@@ -26,10 +27,12 @@ import {
   budgetTriggerTokens,
   contextSettingsEqual,
   applyContextChange,
+  normalizeContextSettings,
   parseBudget,
   parseToggle,
 } from './context-policy.js';
-import { selectAnsweredSpan, selectResetSpan } from './context-surface.js';
+import { readSurfaceEvents, selectAnsweredSpan, selectResetSpans } from './context-surface.js';
+import { errorText, failure, isRecord, success } from './util.js';
 
 export const name = 'dsh-loop/context';
 export const inject = ['commands', 'storageDomain', 'tokenMeter'];
@@ -46,39 +49,16 @@ export const ROUTES = Object.freeze({
 });
 
 const CONTEXT_COMMAND_DESCRIPTION = 'Set this session\'s context budget or per-turn reset policy (DSH extension)';
-const CONTEXT_COMMAND_HINT = 'budget <100K..1M|off> | reset <on|off> | --json';
+const CONTEXT_COMMAND_HINT = 'budget <100K..1M|N|off> | reset <on|off> | --json';
 
 const MAX_BODY_BYTES = 64 * 1024;
-
-function success(text) {
-  return { kind: 'success', text };
-}
-
-function failure(text) {
-  return { kind: 'error', text };
-}
-
-function errorText(error) {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function isRecord(value) {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
+/** Consecutive unhelpful budget compactions before pausing for that route. */
+const MAX_BUDGET_FAILURES = 2;
 
 /** Normalize one stored settings row, or report why it is not one. */
 function parseSettingsRow(value) {
   if (!isRecord(value)) throw new Error('context settings must be an object');
-  if (value.budgetTokens !== undefined && (!Number.isSafeInteger(value.budgetTokens) || value.budgetTokens <= 0)) {
-    throw new Error('budgetTokens must be a positive safe integer');
-  }
-  if (value.reset !== undefined && typeof value.reset !== 'boolean') {
-    throw new Error('reset must be a boolean');
-  }
-  return {
-    ...(value.budgetTokens === undefined ? {} : { budgetTokens: value.budgetTokens }),
-    ...(value.reset === undefined ? {} : { reset: value.reset }),
-  };
+  return normalizeContextSettings(value) ?? {};
 }
 
 /**
@@ -93,13 +73,6 @@ export const loopDomain = Object.freeze({
     [SETTINGS_TABLE]: { valueSchema: { parse: parseSettingsRow } },
   },
 });
-
-// The storage backend validates unit and table names against
-// `/^[a-z][a-z0-9_]*$/` at open time; fail here instead so a bad name is a
-// plugin-load error rather than a fatal profile load failure.
-if (!/^[a-z][a-z0-9_]*$/.test(CONTEXT_DOMAIN_NAME) || !/^[a-z][a-z0-9_]*$/.test(SETTINGS_TABLE)) {
-  throw new Error(`dsh-loop/context: "${CONTEXT_DOMAIN_NAME}" or "${SETTINGS_TABLE}" is not a valid storage unit name`);
-}
 
 /** Parse `/context` input into one mutation, a read, or help. */
 export function parseContextCommand(rawInput) {
@@ -119,6 +92,9 @@ export function parseContextCommand(rawInput) {
     case '?':
       return { kind: 'help', json };
     case 'budget':
+      if (value.length === 0) {
+        throw new Error('Budget value is required; use /context budget off to clear the budget.');
+      }
       return { kind: 'set', json, change: { budgetTokens: parseBudget(value) } };
     case 'reset':
       return { kind: 'set', json, change: { reset: parseToggle(value) } };
@@ -172,35 +148,41 @@ export function parseRouteChange(body) {
 }
 
 /**
- * Replace the previous turn on the model-visible surface with an empty
- * developer node. `deriveEventMessage` returns null for empty developer
- * content, so the model receives no hint that a reset happened: it simply sees
- * the system prompt and the new turn. A visible checkpoint would make the model
- * aware of the reset and tempt it to search the session log for the missing
- * history, which is exactly what the reset is meant to avoid.
+ * Replace the previous turn on the model-visible surface with empty developer
+ * nodes. `deriveEventMessage` returns null for empty developer content, so the
+ * model receives no hint that a reset happened: it simply sees the system
+ * prompt and the new turn. A visible checkpoint would make the model aware of
+ * the reset and tempt it to search the session log for the missing history,
+ * which is exactly what the reset is meant to avoid.
  *
- * The human transcript is append-origin history, so it still shows the previous
- * turn; only the model-visible surface shadows it. A surface replacement must
- * name every node it shadows in `sourceEventSeqs`, the same rule DSH's own
+ * System nodes are preserved; when prompt updates split the old content into
+ * several balanced runs, each run gets its own invisible marker. The human
+ * transcript is append-origin history, so it still shows the previous turn;
+ * only the model-visible surface shadows it. A surface replacement must name
+ * every node it shadows in `sourceEventSeqs`, the same rule DSH's own
  * compaction checkpoint follows.
  *
  * @param session - session whose model surface is replaced.
- * @param position - current turn and step, required by the developer event.
+ * @param position - current turn and step, required by the developer events.
+ * @returns one marker record per replaced span; empty when there is nothing to reset.
  */
-export function appendResetMarker(session, { turn, step }) {
-  const span = selectResetSpan(session);
-  if (span === null) return null;
-  const message = {
-    id: randomUUID(),
-    role: 'developer',
-    content: [],
-    source: { kind: RESET_SOURCE_KIND },
-  };
-  const event = session.append('developer/message', { turn, step, message }, {
-    surfaceOp: { op: 'replace', startSeq: span.startSeq, endSeq: span.endSeq },
-    sourceEventSeqs: span.shadowedSeqs,
-  });
-  return { seq: event.seq, startSeq: span.startSeq, endSeq: span.endSeq, shadowedSeqs: span.shadowedSeqs };
+export function appendResetMarkers(session, { turn, step }, events) {
+  const spans = selectResetSpans(session, events);
+  const markers = [];
+  for (const span of spans) {
+    const message = {
+      id: randomUUID(),
+      role: 'developer',
+      content: [],
+      source: { kind: RESET_SOURCE_KIND },
+    };
+    const event = session.append('developer/message', { turn, step, message }, {
+      surfaceOp: { op: 'replace', startSeq: span.startSeq, endSeq: span.endSeq },
+      sourceEventSeqs: span.shadowedSeqs,
+    });
+    markers.push({ seq: event.seq, startSeq: span.startSeq, endSeq: span.endSeq, shadowedSeqs: span.shadowedSeqs });
+  }
+  return markers;
 }
 
 /**
@@ -215,24 +197,59 @@ export function resolveCompaction(ctx, agent) {
   return agentPresets?.serviceFor?.(agent, 'compaction') ?? ctx.get?.('compaction');
 }
 
+/**
+ * The request header a step on the captured selection will use. A switch
+ * prices the destination route; with no switch, or no durable route yet, the
+ * session's current header is the best available input.
+ */
+export function resolveRequestHeader(session, modelSelection) {
+  const previous = session.requestHeader?.();
+  if (previous === undefined) return undefined;
+  if (modelSelection === undefined
+    || (previous.config?.provider === modelSelection.provider
+      && previous.config?.model === modelSelection.model)) {
+    return previous;
+  }
+  if (previous.config?.provider === undefined || previous.config?.model === undefined) return previous;
+  // Mirrors DSH's switched-header rule: the previous reasoning effort never
+  // carries over, and an adapter-materialized output cap is not pinned.
+  const config = { ...previous.config, ...modelSelection };
+  if (modelSelection.reasoningEffort === undefined) delete config.reasoningEffort;
+  if (previous.adapterDefaults?.maxTokens === true) delete config.maxTokens;
+  const header = { ...previous, config };
+  delete header.adapterDefaults;
+  return header;
+}
+
+/**
+ * Projected next-request occupancy, with the provider-anchored sample only as
+ * a fallback when a full measurement is unavailable.
+ */
+export function measureBudgetUsage(ctx, agent, header) {
+  try {
+    const measured = ctx.tokenMeter.measure(agent.session, header);
+    if (measured?.totalTokens !== undefined) return measured.totalTokens;
+  } catch {
+    // Fall back to the provider-anchored sample below.
+  }
+  try {
+    return ctx.tokenMeter.contextPressure(agent.session).pressureTokens;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Run the budget-driven compaction over the answered history. */
-export async function compactToBudget(ctx, agent, settings, signal, compaction) {
+export async function compactToBudget(ctx, agent, settings, signal, compaction, header, events) {
   const trigger = budgetTriggerTokens(settings);
   if (trigger === undefined) return null;
-  const pressure = ctx.tokenMeter.contextPressure(agent.session);
-  let measured;
-  try {
-    measured = ctx.tokenMeter.measure(agent.session);
-  } catch {
-    // Fall back to the provider-anchored sample when a full measurement fails.
-  }
   // The meter's contextPressure helper exposes only the provider-anchored
   // sample. The next request can be larger than that sample by everything the
   // surface gained since it; measure().totalTokens is the projected next-request
-  // cost shown by the context meter, so the budget must gate on that value.
-  const usedTokens = measured?.totalTokens ?? pressure.pressureTokens;
+  // cost, so the budget gates on that value.
+  const usedTokens = measureBudgetUsage(ctx, agent, header);
   if (usedTokens === undefined || usedTokens < trigger) return null;
-  const span = selectAnsweredSpan(agent.session);
+  const span = selectAnsweredSpan(agent.session, events);
   if (span === null) return null;
   if (compaction === undefined) return null;
   return await compaction.compactRegion(span.startSeq, span.endSeq, agent, signal);
@@ -301,6 +318,11 @@ export function registerRoutes(ctx, { read, write, ready, getOpenError }) {
         return;
       }
       if (req.method === 'POST') {
+        const contentType = typeof req.headers?.['content-type'] === 'string' ? req.headers['content-type'] : '';
+        if (!/^application\/json(?:\s*;|$)/i.test(contentType)) {
+          sendRouteError(res, 415, 'unsupported-media-type', 'Content-Type must be application/json.');
+          return;
+        }
         const text = await readBoundedBody(req);
         if (text === null) {
           sendRouteError(res, 413, 'too-large', 'Body exceeds the 64 KiB limit.');
@@ -449,28 +471,73 @@ export function apply(ctx) {
     // order never decides whether the controls get their channel.
     const routeFiber = registerRoutes(ctx, { read, write, ready, getOpenError: () => openError });
 
-    const resetDone = new WeakMap();
+    const budgetFailures = new WeakMap();
 
-    const disposePreStep = ctx.on('agent/pre-step', async ({ agent, step, turn, signal }, next) => {
+    const disposePreStep = ctx.on('agent/pre-step', async ({ agent, step, turn, signal, modelSelection }, next) => {
       await ready;
       if (openError !== undefined) return next();
       const settings = settingsOf(agent.session.id);
       if (settings === undefined) return next();
       try {
+        // `appendResetMarkers` is already idempotent: the span selector skips
+        // runs that are only invisible replacements, so a repeated pre-step
+        // (retry, overflow recovery) writes nothing.
+        let surfaceEvents;
         if (settings.reset === true && step === 1) {
-          const done = resetDone.get(agent);
-          if (done === undefined || done.turn !== turn || done.generation !== agent.session.surface.replaceGeneration) {
-            const marker = appendResetMarker(agent.session, { turn, step });
-            if (marker !== null) resetDone.set(agent, { turn, generation: agent.session.surface.replaceGeneration });
-          }
+          surfaceEvents = await readSurfaceEvents(agent.session);
+          const markers = appendResetMarkers(agent.session, { turn, step }, surfaceEvents);
+          if (markers.length > 0) surfaceEvents = undefined;
+          // A new turn's reset starts a fresh budget epoch.
+          budgetFailures.delete(agent);
         }
         if (settings.budgetTokens !== undefined) {
+          const events = surfaceEvents ?? await readSurfaceEvents(agent.session);
           // The compactor is mounted inside the Agent's isolated preset group,
           // not the profile root; ask the preset registry for that group's
           // service instance. This is the sanctioned lookup for preset-scoped
           // services and does not require the profile plugin to inject it.
           const compaction = resolveCompaction(ctx, agent);
-          await compactToBudget(ctx, agent, settings, signal, compaction);
+          const header = resolveRequestHeader(agent.session, modelSelection);
+          const target = header?.config?.provider !== undefined && header?.config?.model !== undefined
+            ? `${header.config.provider}/${header.config.model}`
+            : undefined;
+          const trigger = budgetTriggerTokens(settings);
+          const recorded = budgetFailures.get(agent);
+          let failures = recorded !== undefined && recorded.target === target && recorded.budget === settings.budgetTokens
+            ? recorded.count
+            : 0;
+          if (failures >= MAX_BUDGET_FAILURES) {
+            // If occupancy fell below the trigger through another compaction,
+            // or the route/budget changed, the pause is over.
+            const current = measureBudgetUsage(ctx, agent, header);
+            if (current !== undefined && trigger !== undefined && current < trigger) {
+              budgetFailures.delete(agent);
+              failures = 0;
+            }
+          }
+          if (failures < MAX_BUDGET_FAILURES) {
+            let result;
+            try {
+              result = await compactToBudget(ctx, agent, settings, signal, compaction, header, events);
+            } catch (error) {
+              budgetFailures.set(agent, { target, budget: settings.budgetTokens, count: failures + 1 });
+              throw error;
+            }
+            if (result !== null) {
+              // A committed checkpoint ends a pause, like DSH's own pressure
+              // policy; re-measure to detect a summary that did not bring the
+              // projected request below the budget.
+              budgetFailures.delete(agent);
+              const remaining = measureBudgetUsage(ctx, agent, header);
+              if (remaining !== undefined && trigger !== undefined && remaining >= trigger) {
+                const count = failures + 1;
+                budgetFailures.set(agent, { target, budget: settings.budgetTokens, count });
+                ctx.logger?.warn?.(
+                  `dsh-loop/context: budget compaction committed but projected usage is still ${remaining} >= ${trigger}; pausing after ${count}/${MAX_BUDGET_FAILURES} attempts on this route`,
+                );
+              }
+            }
+          }
         }
       } catch (error) {
         ctx.logger?.warn?.(`dsh-loop/context: pre-step policy failed: ${errorText(error)}; continuing the turn`);
@@ -478,8 +545,24 @@ export function apply(ctx) {
       return next();
     });
 
+    // Settings are keyed by Session id, so a permanent Session deletion is the
+    // owner's cue to remove its row. The event may fire while the plugin is
+    // still opening its domain; `ready` resolves either way.
+    const disposeSessionDeleted = ctx.on('workspace/session-deleted', async request => {
+      await ready;
+      if (openError !== undefined || table === undefined) return;
+      for (const sessionId of request?.sessionIds ?? []) {
+        try {
+          if (table.get(sessionId) !== undefined) await table.delete(sessionId);
+        } catch (error) {
+          ctx.logger?.warn?.(`dsh-loop/context: could not remove settings for deleted session ${sessionId}: ${errorText(error)}`);
+        }
+      }
+    });
+
     return async () => {
       disposePreStep();
+      disposeSessionDeleted();
       disposeCommand();
       // `ctx.inject` returns a Fiber, not a disposer function. Its own effect
       // teardown removes the routes; disposing it explicitly keeps the order

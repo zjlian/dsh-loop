@@ -1,13 +1,11 @@
-import { AUTONOMOUS_DYNAMIC_SENTINEL, AUTONOMOUS_LOOP_CHECK } from './prompts.js';
+import { AUTONOMOUS_DYNAMIC_SENTINEL } from './prompts.js';
 
 export { AUTONOMOUS_DYNAMIC_SENTINEL };
 
 export const TITLE_PREFIX = 'Loop · ';
 export const LEGACY_SELF_PACED_MARKER = '[DSH LOOP · SELF-PACED]';
-export const SELF_PACED_MARKER = LEGACY_SELF_PACED_MARKER;
 export const CLAUDE_CODE_PARITY_VERSION = '2.1.358';
 
-export const MIN_LOOP_INTERVAL_SECONDS = 60;
 export const MAX_INTERVAL_SECONDS = 30 * 24 * 60 * 60;
 export const MAX_LOOP_AGE_DAYS = 30;
 export const MAX_LOOP_AGE_MS = MAX_LOOP_AGE_DAYS * 24 * 60 * 60 * 1000;
@@ -15,7 +13,6 @@ export const MAX_LOOP_TASKS_PER_SESSION = 50;
 export const SELF_PACED_DELAY_MIN_SECONDS = 60;
 export const SELF_PACED_DELAY_MAX_SECONDS = 3600;
 export const MAX_TIMER_MS = 2_147_483_647;
-export const BUILT_IN_MAINTENANCE_PROMPT = AUTONOMOUS_LOOP_CHECK;
 
 export class LoopInputError extends Error {
   constructor(message) {
