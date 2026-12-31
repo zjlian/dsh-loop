@@ -10,7 +10,7 @@
 - **固定间隔**：`/loop 5m <prompt>`、`/loop <prompt> every 2 hours`。创建本地时区 cron 任务后立刻执行第一次，后续按 cron 触发
 - **动态自调节奏**：`/loop <prompt>` 或不带参数。先立刻执行一次；模型认为还要继续时调用 `ScheduleWakeup`，自己选 `60–3600` 秒的延迟并说明原因
 - **默认任务**：不带 prompt 时，先读项目 `.claude/loop.md`，再读 `~/.claude/loop.md`（25,000 字节），否则跑内置自主巡检（Claude 的 "Autonomous loop check"）
-- **动态提示词**：固定间隔、动态模式、自主默认、`loop.md`、`ScheduleWakeup` 工具描述都按 Claude Code 语义移植；对 DSH 不存在的 telemetry、终端 noop 折叠和“看不到 reasoning”等效果，模型可见文案已如实改写
+- **动态提示词**：固定间隔、动态模式、自主默认、`loop.md`、`ScheduleWakeup` 工具描述都按 Claude Code 语义移植；对 DSH 不存在的 telemetry、终端 noop 折叠，以及 reasoning 可见性、缓存 TTL 等差异，模型可见文案已按实际情况改写
 - **工具协议**：`ScheduleWakeup({ delaySeconds, reason, prompt, noop, stop })`，没有自定义 `state`，没有 `schedule_id`
 - **30 天过期**：固定循环和动态续约任务从创建起 30 天后自动删除；动态续约复用同一条任务，不会重置 30 天
 - **DSH 管理扩展**：`/loop` 本身严格按 Claude 解析，不占用 `list`、`stop` 等词；管理放在独立的 `/loops` 命令
@@ -165,7 +165,7 @@ npm run build   # 重新生成 client.js（改 src/client/*.js 后需要）
 npm test
 ```
 
-测试覆盖 Claude 解析与 cron 取整、`loop.md` 查找与截断及动态工作目录、固定立即执行/tick 提示、首次投递失败或 `schedule.run` 返回 `schedule_execution_pending`/`schedule_not_found` 时保留完整提示词、动态初始提示、`ScheduleWakeup` 创建/复用/夹取/停止/校验、子代理会话拦截、`/loops` 管理、旧任务迁移、30 天过期和 `schedule/changed` 续期监听，以及上下文组件的预算解析、`/context` 命令、表面区间选择（工具调用配对平衡、保留未读工具结果与尾部 checkpoint、读取 `readEvents` 快照）、模型不可见的空 developer 重置替换（保留系统提示更新）与幂等、旧可见标记的清理、按下一次请求预测成本并带切换后模型 header 触发预算、从 preset 组解析压缩器、owner-only 路由与 JSON content-type、会话删除后的设置清理、storage domain 卸载等待和遗留 domain 自愈。另有测试校验 `client.js` 与客户端片段的新鲜度。
+测试覆盖 Claude 解析与 cron 取整、`loop.md` 查找与截断及动态工作目录、固定立即执行/tick 提示、首次投递失败或 `schedule.run` 返回 `schedule_execution_pending`/`schedule_not_found` 时保留完整提示词、动态初始提示、`ScheduleWakeup` 创建/复用/夹取/停止/校验、子代理会话拦截、`/loops` 管理、旧任务迁移、30 天过期和 `schedule/changed` 续期监听，以及上下文组件的预算解析、`/context` 命令、表面区间选择（工具调用配对平衡、保留未读工具结果与尾部 checkpoint、读取 `readEvents` 快照）、`agent/pre-step` 集成（重置多区间、预算压缩器解析与未触发/缺失降级）、模型不可见的空 developer 重置替换（保留系统提示更新）与幂等、旧可见标记的清理、按下一次请求预测成本并带切换后模型 header 触发预算、从 preset 组解析压缩器、owner-only 路由与 JSON content-type、会话删除后的设置清理、storage domain 卸载等待和遗留 domain 自愈。另有测试校验 `client.js` 与客户端片段的新鲜度。
 
 浏览器半边是纯 JS 片段（`src/client/*.js`）由 `scripts/build-client.mjs` 拼成 Module Loader 格式的 `client.js`，不依赖打包器；React 从页面的模块表取得。
 

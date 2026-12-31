@@ -242,7 +242,7 @@ export function measureBudgetUsage(ctx, agent, header) {
 /** Run the budget-driven compaction over the answered history. */
 export async function compactToBudget(ctx, agent, settings, signal, compaction, header, events) {
   const trigger = budgetTriggerTokens(settings);
-  if (trigger === undefined) return null;
+  if (trigger === undefined || compaction === undefined) return null;
   // The meter's contextPressure helper exposes only the provider-anchored
   // sample. The next request can be larger than that sample by everything the
   // surface gained since it; measure().totalTokens is the projected next-request
@@ -251,7 +251,6 @@ export async function compactToBudget(ctx, agent, settings, signal, compaction, 
   if (usedTokens === undefined || usedTokens < trigger) return null;
   const span = selectAnsweredSpan(agent.session, events);
   if (span === null) return null;
-  if (compaction === undefined) return null;
   return await compaction.compactRegion(span.startSeq, span.endSeq, agent, signal);
 }
 
@@ -491,50 +490,52 @@ export function apply(ctx) {
           budgetFailures.delete(agent);
         }
         if (settings.budgetTokens !== undefined) {
-          const events = surfaceEvents ?? await readSurfaceEvents(agent.session);
           // The compactor is mounted inside the Agent's isolated preset group,
           // not the profile root; ask the preset registry for that group's
           // service instance. This is the sanctioned lookup for preset-scoped
           // services and does not require the profile plugin to inject it.
           const compaction = resolveCompaction(ctx, agent);
-          const header = resolveRequestHeader(agent.session, modelSelection);
-          const target = header?.config?.provider !== undefined && header?.config?.model !== undefined
-            ? `${header.config.provider}/${header.config.model}`
-            : undefined;
-          const trigger = budgetTriggerTokens(settings);
-          const recorded = budgetFailures.get(agent);
-          let failures = recorded !== undefined && recorded.target === target && recorded.budget === settings.budgetTokens
-            ? recorded.count
-            : 0;
-          if (failures >= MAX_BUDGET_FAILURES) {
-            // If occupancy fell below the trigger through another compaction,
-            // or the route/budget changed, the pause is over.
-            const current = measureBudgetUsage(ctx, agent, header);
-            if (current !== undefined && trigger !== undefined && current < trigger) {
-              budgetFailures.delete(agent);
-              failures = 0;
+          if (compaction !== undefined) {
+            const events = surfaceEvents ?? await readSurfaceEvents(agent.session);
+            const header = resolveRequestHeader(agent.session, modelSelection);
+            const target = header?.config?.provider !== undefined && header?.config?.model !== undefined
+              ? `${header.config.provider}/${header.config.model}`
+              : undefined;
+            const trigger = budgetTriggerTokens(settings);
+            const recorded = budgetFailures.get(agent);
+            let failures = recorded !== undefined && recorded.target === target && recorded.budget === settings.budgetTokens
+              ? recorded.count
+              : 0;
+            if (failures >= MAX_BUDGET_FAILURES) {
+              // If occupancy fell below the trigger through another compaction,
+              // or the route/budget changed, the pause is over.
+              const current = measureBudgetUsage(ctx, agent, header);
+              if (current !== undefined && trigger !== undefined && current < trigger) {
+                budgetFailures.delete(agent);
+                failures = 0;
+              }
             }
-          }
-          if (failures < MAX_BUDGET_FAILURES) {
-            let result;
-            try {
-              result = await compactToBudget(ctx, agent, settings, signal, compaction, header, events);
-            } catch (error) {
-              budgetFailures.set(agent, { target, budget: settings.budgetTokens, count: failures + 1 });
-              throw error;
-            }
-            if (result !== null) {
-              // A committed checkpoint ends a pause, like DSH's own pressure
-              // policy; re-measure to detect a summary that did not bring the
-              // projected request below the budget.
-              budgetFailures.delete(agent);
-              const remaining = measureBudgetUsage(ctx, agent, header);
-              if (remaining !== undefined && trigger !== undefined && remaining >= trigger) {
-                const count = failures + 1;
-                budgetFailures.set(agent, { target, budget: settings.budgetTokens, count });
-                ctx.logger?.warn?.(
-                  `dsh-loop/context: budget compaction committed but projected usage is still ${remaining} >= ${trigger}; pausing after ${count}/${MAX_BUDGET_FAILURES} attempts on this route`,
-                );
+            if (failures < MAX_BUDGET_FAILURES) {
+              let result;
+              try {
+                result = await compactToBudget(ctx, agent, settings, signal, compaction, header, events);
+              } catch (error) {
+                budgetFailures.set(agent, { target, budget: settings.budgetTokens, count: failures + 1 });
+                throw error;
+              }
+              if (result !== null) {
+                // A committed checkpoint ends a pause, like DSH's own pressure
+                // policy; re-measure to detect a summary that did not bring the
+                // projected request below the budget.
+                budgetFailures.delete(agent);
+                const remaining = measureBudgetUsage(ctx, agent, header);
+                if (remaining !== undefined && trigger !== undefined && remaining >= trigger) {
+                  const count = failures + 1;
+                  budgetFailures.set(agent, { target, budget: settings.budgetTokens, count });
+                  ctx.logger?.warn?.(
+                    `dsh-loop/context: budget compaction committed but projected usage is still ${remaining} >= ${trigger}; pausing after ${count}/${MAX_BUDGET_FAILURES} attempts on this route`,
+                  );
+                }
               }
             }
           }
