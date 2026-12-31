@@ -28,7 +28,7 @@ const COPY = {
     'budget.hint': '到达预算的 90% 时提前压缩；低于模型默认值可节省缓存与输入费用。',
     'budget.above': '高于模型默认 {window}',
     'reset.label': '每轮重置',
-    'reset.title': '每个新回合开始前丢弃上一回合；模型只看到系统提示和当前消息。重置时上下文长度不生效。',
+    'reset.title': '每个新回合开始前丢弃上一回合；模型只看到系统提示和当前消息。回合内的上下文长度限制仍然生效。',
     'failed': '保存失败：{message}',
   },
   en: {
@@ -40,7 +40,7 @@ const COPY = {
     'budget.hint': 'Compacts once the conversation reaches 90% of the budget; a budget below the model default saves cache and input cost.',
     'budget.above': 'above the model default {window}',
     'reset.label': 'Reset each turn',
-    'reset.title': 'Drop the previous turn before each new one; the model sees only the system prompt and the current message. The budget does not apply while reset is on.',
+    'reset.title': 'Drop the previous turn before each new one; the model sees only the system prompt and the current message. The context budget still applies inside a turn.',
     'failed': 'Could not save: {message}',
   },
 }
@@ -61,8 +61,12 @@ const CONTROL_HEIGHT = 28
 // a `border` shorthand would not re-expand over a previously set long-hand on
 // the way back, leaving the chip with no border at all after a clear.
 const styles = {
+  // The host row pads 20px on the left and 16px on the right, and pushes this
+  // slot to the right edge; the 4px margin restores the left side's clearance
+  // so the controls sit as far from the card as the workspace chip does.
   wrap: {
     display: 'inline-flex', alignItems: 'center', gap: 10, height: CONTROL_HEIGHT,
+    marginRight: 4,
   },
   chip: {
     display: 'inline-flex', alignItems: 'center', gap: 4, height: 26, padding: '0 9px',
@@ -333,9 +337,11 @@ function ContextControls({ sessionId, t, run, reportFailure }) {
     h('div', { ref: anchor, style: styles.wrap },
       h(Chip, {
         set: budget !== null,
-        disabled: busy || reset,
+        // The budget is independent of the reset policy: reset acts between
+        // turns, the budget caps pressure inside one, so both can be on.
+        disabled: busy,
         label: budget === null ? t('budget.unset') : labelOf(budget),
-        title: reset ? t('reset.title') : t('budget.title'),
+        title: t('budget.title'),
         clearLabel: t('budget.clearTitle'),
         onOpen: () => setOpen(true),
         onClear: () => { void apply({ budgetTokens: null }) },
