@@ -118,7 +118,7 @@ Claude Code 没有 `/loop list/stop` 子命令，所以本插件把它们放在�
  /context --json             机器可读输出，供 UI 使用
 ```
 
-预算的触发点是预算的 90%：会话压力到达后调用 DSH 自己的 `compactRegion` 做摘要压缩，比模型窗口的默认阈值更早。它不会缩小模型实际能接受的窗口；单条超大的工具结果仍可能超过预算，由 DSH 的溢出恢复兜底。
+预算的触发点是预算的 90%：判断时使用 DSH token meter 对**下一次请求**的预测占用（与右侧上下文胶囊显示的数值一致），而不是只看到上一次请求的 provider 样本，因此当前回合新增工具结果后也能及时触发。到达阈值后调用 DSH 自己的 `compactRegion` 做摘要压缩，比模型窗口的默认阈值更早。压缩器从 Agent 实际使用的 preset 组解析（`agentPresets.serviceFor(agent, 'compaction')`），不是从根插件上下文取。它不会缩小模型实际能接受的窗口；单条超大的工具结果仍可能超过预算，由 DSH 的溢出恢复兜底。
 
 ## 30 天过期
 
@@ -133,7 +133,7 @@ git clone https://github.com/zjlian/dsh-loop.git
 plugin_manager install_bundle target="<absolute path to dsh-loop>"
 ```
 
-`dsh-loop` 依赖已启用的 `commands`、`schedule`、`tools` 服务；`dsh-loop/context` 依赖 `commands`、`storageDomain`、`tokenMeter`，压缩时可选使用 `compaction`。安装或更新后调用 `set_plugin` 重载即可生效。
+`dsh-loop` 依赖已启用的 `commands`、`schedule`、`tools` 服务；`dsh-loop/context` 依赖 `commands`、`storageDomain`、`tokenMeter`。预算压缩器通过 Agent 的 preset 组解析（`agentPresets.serviceFor(agent, 'compaction')`）；没有压缩器时重置策略和控件仍然可用，只是预算不会触发压缩。安装或更新后调用 `set_plugin` 重载即可生效。
 
 ## 兼容性
 
@@ -162,7 +162,7 @@ npm run build   # 重新生成 client.js（改 src/client/*.js 后需要）
 npm test
 ```
 
-测试覆盖 Claude 解析与 cron 取整、`loop.md` 查找与截断、固定立即执行/tick 提示、动态初始提示、`ScheduleWakeup` 创建/复用/夹取/停止/校验、`/loops` 管理、旧任务迁移和 30 天过期，以及上下文组件的预算解析、`/context` 命令、表面区间选择（工具调用配对平衡）、模型不可见的空 developer 重置替换与幂等、旧可见标记的清理、storage domain 卸载等待和遗留 domain 自愈。
+测试覆盖 Claude 解析与 cron 取整、`loop.md` 查找与截断、固定立即执行/tick 提示、动态初始提示、`ScheduleWakeup` 创建/复用/夹取/停止/校验、`/loops` 管理、旧任务迁移和 30 天过期，以及上下文组件的预算解析、`/context` 命令、表面区间选择（工具调用配对平衡）、模型不可见的空 developer 重置替换与幂等、旧可见标记的清理、按下一次请求预测成本触发预算、从 preset 组解析压缩器、storage domain 卸载等待和遗留 domain 自愈。
 
 浏览器半边是纯 JS 片段（`src/client/*.js`）由 `scripts/build-client.mjs` 拼成 Module Loader 格式的 `client.js`，不依赖打包器；React 从页面的模块表取得。
 

@@ -203,15 +203,37 @@ export function appendResetMarker(session, { turn, step }) {
   return { seq: event.seq, startSeq: span.startSeq, endSeq: span.endSeq, shadowedSeqs: span.shadowedSeqs };
 }
 
+/**
+ * Resolve the compactor that belongs to an Agent's isolated preset group.
+ * `compaction` is composed inside the preset scope rather than the profile
+ * root, so `ctx.get('compaction')` on the plugin context is undefined; the
+ * preset registry's `serviceFor` is the supported lookup. A root provider is
+ * kept as a fallback for compositions that mount compaction globally.
+ */
+export function resolveCompaction(ctx, agent) {
+  const agentPresets = ctx.get?.('agentPresets');
+  return agentPresets?.serviceFor?.(agent, 'compaction') ?? ctx.get?.('compaction');
+}
+
 /** Run the budget-driven compaction over the answered history. */
-export async function compactToBudget(ctx, agent, settings, signal) {
+export async function compactToBudget(ctx, agent, settings, signal, compaction) {
   const trigger = budgetTriggerTokens(settings);
   if (trigger === undefined) return null;
   const pressure = ctx.tokenMeter.contextPressure(agent.session);
-  if (pressure.pressureTokens === undefined || pressure.pressureTokens < trigger) return null;
+  let measured;
+  try {
+    measured = ctx.tokenMeter.measure(agent.session);
+  } catch {
+    // Fall back to the provider-anchored sample when a full measurement fails.
+  }
+  // The meter's contextPressure helper exposes only the provider-anchored
+  // sample. The next request can be larger than that sample by everything the
+  // surface gained since it; measure().totalTokens is the projected next-request
+  // cost shown by the context meter, so the budget must gate on that value.
+  const usedTokens = measured?.totalTokens ?? pressure.pressureTokens;
+  if (usedTokens === undefined || usedTokens < trigger) return null;
   const span = selectAnsweredSpan(agent.session);
   if (span === null) return null;
-  const compaction = ctx.get('compaction');
   if (compaction === undefined) return null;
   return await compaction.compactRegion(span.startSeq, span.endSeq, agent, signal);
 }
@@ -443,7 +465,12 @@ export function apply(ctx) {
           }
         }
         if (settings.budgetTokens !== undefined) {
-          await compactToBudget(ctx, agent, settings, signal);
+          // The compactor is mounted inside the Agent's isolated preset group,
+          // not the profile root; ask the preset registry for that group's
+          // service instance. This is the sanctioned lookup for preset-scoped
+          // services and does not require the profile plugin to inject it.
+          const compaction = resolveCompaction(ctx, agent);
+          await compactToBudget(ctx, agent, settings, signal, compaction);
         }
       } catch (error) {
         ctx.logger?.warn?.(`dsh-loop/context: pre-step policy failed: ${errorText(error)}; continuing the turn`);

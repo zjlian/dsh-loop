@@ -14,7 +14,9 @@ import { selectAnsweredSpan, selectResetSpan } from '../src/context-surface.js';
 import {
   RESET_SOURCE_KIND,
   appendResetMarker,
+  compactToBudget,
   parseContextCommand,
+  resolveCompaction,
   settingsView,
 } from '../src/context.js';
 
@@ -163,6 +165,85 @@ test('settingsView reports model default and trigger tokens for the UI', () => {
   assert.equal(view.budgetLabel, '200K');
   assert.equal(view.triggerTokens, 180_000);
   assert.equal(view.reset, true);
+});
+
+test('compactToBudget gates on the projected next-request cost, not only the last provider sample', async () => {
+  const { session } = makeSession([
+    textMessage('system', 'prompt'),
+    textMessage('user', 'first'),
+    textMessage('assistant', 'reply'),
+  ]);
+  const agent = { session };
+  const signal = new AbortController().signal;
+  let call;
+  const compaction = {
+    async compactRegion(start, end, passedAgent, passedSignal) {
+      call = { start, end, passedAgent, passedSignal };
+      return { ok: true };
+    },
+  };
+  let measured = false;
+  const ctx = {
+    tokenMeter: {
+      contextPressure: () => ({ pressureTokens: 50_000, contextWindow: 1_000_000 }),
+      measure: () => {
+        measured = true;
+        return { totalTokens: 95_000, surfaceTokens: 90_000 };
+      },
+    },
+  };
+  const result = await compactToBudget(ctx, agent, { budgetTokens: 100_000 }, signal, compaction);
+  assert.equal(measured, true);
+  assert.deepEqual(call, { start: 2, end: 3, passedAgent: agent, passedSignal: signal });
+  assert.deepEqual(result, { ok: true });
+});
+
+test('compactToBudget leaves a session alone while the projected next request stays below the trigger', async () => {
+  const { session } = makeSession([
+    textMessage('system', 'prompt'),
+    textMessage('user', 'first'),
+    textMessage('assistant', 'reply'),
+  ]);
+  let called = false;
+  const ctx = {
+    tokenMeter: {
+      contextPressure: () => ({ pressureTokens: 50_000, contextWindow: 1_000_000 }),
+      measure: () => ({ totalTokens: 89_999 }),
+    },
+  };
+  const result = await compactToBudget(
+    ctx,
+    { session },
+    { budgetTokens: 100_000 },
+    undefined,
+    { async compactRegion() { called = true; } },
+  );
+  assert.equal(result, null);
+  assert.equal(called, false);
+});
+
+test('resolveCompaction reads the agent preset service before falling back to the root', () => {
+  const presetService = { compactRegion() {} };
+  const rootService = { compactRegion() {} };
+  const agent = {};
+  const ctx = {
+    get(name) {
+      if (name === 'agentPresets') {
+        return {
+          serviceFor(passedAgent, serviceName) {
+            return serviceName === 'compaction' && passedAgent === agent ? presetService : undefined;
+          },
+        };
+      }
+      if (name === 'compaction') return rootService;
+      return undefined;
+    },
+  };
+  assert.equal(resolveCompaction(ctx, agent), presetService);
+  const fallback = {
+    get(name) { return name === 'compaction' ? rootService : undefined; },
+  };
+  assert.equal(resolveCompaction(fallback, agent), rootService);
 });
 
 test('selectResetSpan covers everything after the system head', () => {
