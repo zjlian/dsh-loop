@@ -315,16 +315,24 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = React.useState(false)
       const anchor = React.useRef(null)
       const retryTimer = React.useRef(null)
+      // Responses are keyed to the Session they were read for. A slot occurrence can
+      // be rebound to another Session without remounting, so an older read must not
+      // paint its settings (including a previous Session's reset checkbox) over the
+      // new one.
+      const requestSeq = React.useRef(0)
 
       // The Host half registers its route through an optional `webServer` inject and
       // opens its storage domain asynchronously, so a control mounted right after the
       // plugin is re-enabled can race ahead of both and read a 404 or 503. Retry with
       // a growing delay instead of giving up: the first successful read mounts the
       // controls, and a component that stays mounted keeps the retry alive.
-      const refresh = React.useCallback(async (attempt = 0) => {
+      const refresh = React.useCallback(async (attempt, token) => {
         try {
-          setSettings(await run('read'))
+          const view = await run('read')
+          if (token !== requestSeq.current) return
+          setSettings(view)
         } catch (error) {
+          if (token !== requestSeq.current) return
           if (attempt >= READ_RETRY_LIMIT) {
             // Without the Host component the controls stay inert instead of failing the row.
             console.error('[dsh-loop] context controls could not read settings:', error)
@@ -332,14 +340,21 @@ window.__ModuleLoader__.load({
             return
           }
           const delay = Math.min(4000, 150 * 2 ** attempt)
-          const timer = setTimeout(() => { void refresh(attempt + 1) }, delay)
+          const timer = setTimeout(() => {
+            if (token === requestSeq.current) void refresh(attempt + 1, token)
+          }, delay)
           retryTimer.current = timer
         }
       }, [run])
 
       React.useEffect(() => {
-        void refresh()
+        const token = ++requestSeq.current
+        // Do not show the previous Session's values while this one is being read.
+        setSettings(undefined)
+        setOpen(false)
+        void refresh(0, token)
         return () => {
+          requestSeq.current += 1
           if (retryTimer.current !== null) clearTimeout(retryTimer.current)
           retryTimer.current = null
         }
@@ -347,9 +362,11 @@ window.__ModuleLoader__.load({
 
       const apply = React.useCallback(async change => {
         if (busy) return
+        const token = requestSeq.current
         setBusy(true)
         try {
-          setSettings(await run('write', change))
+          const view = await run('write', change)
+          if (token === requestSeq.current) setSettings(view)
         } catch (error) {
           console.error('[dsh-loop] context controls could not save settings:', error)
           if (reportFailure) reportFailure(t('failed', { message: error instanceof Error ? error.message : String(error) }))

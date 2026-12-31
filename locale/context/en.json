@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Context controls",
+    "description": "Per-session context budget and reset controls. The budget triggers DSH's native summarizing compaction once pressure reaches 90% of the budget; Reset drops the previous turn before each new turn. They are independent."
+  }
+}

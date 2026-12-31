@@ -11,6 +11,8 @@
     "./context": "./src/context.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
+    "./context/locale/*.json": "./locale/context/*.json",
+    "./context/icon": "./icon.svg",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
@@ -19,7 +21,7 @@
     "client.js",
     "src",
     "cordis.patch.yml",
-    "locale/*.json",
+    "locale",
     "icon.svg",
     "README.md",
     "LICENSE"

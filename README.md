@@ -103,6 +103,8 @@ Claude Code 没有 `/loop list/stop` 子命令，所以本插件把它们放在�
 
 设置按会话保存在插件的 storage domain（`dsh_loop`），Host 重启后保留；不写入会话日志，只在使用重置时写一条带 `surfaceOp: replace` 的标记消息。
 
+没有保存过设置的会话使用默认态：上下文长度跟随模型窗口，**每轮重置不勾选**。设置按 session id 隔离，切换会话时控件会重新读取当前会话的值。
+
 也可以用命令控制：
 
 ```text
@@ -156,19 +158,21 @@ npm run build   # 重新生成 client.js（改 src/client/*.js 后需要）
 npm test
 ```
 
-测试覆盖 Claude 解析与 cron 取整、`loop.md` 查找与截断、固定立即执行/tick 提示、动态初始提示、`ScheduleWakeup` 创建/复用/夹取/停止/校验、`/loops` 管理、旧任务迁移和 30 天过期，以及上下文组件的预算解析、`/context` 命令、表面区间选择（工具调用配对平衡）、重置标记写入与幂等。
+测试覆盖 Claude 解析与 cron 取整、`loop.md` 查找与截断、固定立即执行/tick 提示、动态初始提示、`ScheduleWakeup` 创建/复用/夹取/停止/校验、`/loops` 管理、旧任务迁移和 30 天过期，以及上下文组件的预算解析、`/context` 命令、表面区间选择（工具调用配对平衡）、重置标记写入与幂等、storage domain 卸载等待和遗留 domain 自愈。
 
 浏览器半边是纯 JS 片段（`src/client/*.js`）由 `scripts/build-client.mjs` 拼成 Module Loader 格式的 `client.js`，不依赖打包器；React 从页面的模块表取得。
 
 ### 改了 `client.js` 之后怎么让它生效
 
-DSH 的 Client 热更新（`dsh-client-hmr`）只在 Web 组合里推送 `rebuilt` 帧；**桌面版（Electron）不消费这条流**，所以改了 `client.js` 之后页面不会自动换模块，Host 侧 `set_plugin` 重组的也只是 Loader 树，不会让浏览器重新拉取 bundle。让新 bundle 生效的正确操作是：
+启用、停用插件行走的是 DSH 的 Loader 条目协调，**会实时同步到页面**，不需要刷新；本插件关闭再打开后控件能重新出现，修复的是 Host 侧 storage domain 的释放顺序（卸载必须等待 `close()`，否则重新启用会撞上 `already-open` 并一直返回 503）。
+
+但“源代码文件变了之后，自动替换已加载的 Browser 模块”的 `rebuilt` 帧走的是 Web 组合的 pluginEvents 流，桌面版不保证送达。改了 `client.js` 之后：
 
 1. `npm run build` 重新生成 `client.js`
-2. 让 Host 重组一次 graph（插件页关闭再打开，或 `set_plugin`）——这会让 Host 重新 stat 并更新该条目的 revision
-3. **刷新页面**（Ctrl+R / F5）
+2. **刷新页面**（Ctrl+R / F5），让页面重新拉 boot graph 和新的 bundle
+3. 如果刷新后仍是旧模块，再重启 DSH
 
-第 3 步是关键：桌面 Host 在启动时把 bundle 读进内存，只有页面刷新才会重新拉 boot graph 并下载新 revision。只做第 2 步不刷新，页面拿到的仍是旧模块。不需要退出重开 DSH。
+插件行的关闭和重新打开本身不需要刷新，也不需要重启 DSH。
 
 ## License
 

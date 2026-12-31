@@ -313,11 +313,28 @@ export function apply(ctx) {
   ctx.effect(() => {
     let table;
     let openError;
+    let domain;
     // A storage failure degrades this component (commands report it, the
     // pre-step policy stays out of the way) instead of failing the profile.
     const ready = (async () => {
       try {
-        const domain = await ctx.storageDomain.open(loopDomain);
+        const openOnce = () => ctx.storageDomain.open(loopDomain);
+        try {
+          domain = await openOnce();
+        } catch (error) {
+          // A previous version of this component threw while disposing its
+          // routes, so its `close()` never ran and its domain stayed reserved
+          // until the Host restarted; every later enable then failed with
+          // `already-open`. The name belongs to this plugin alone, and
+          // `Domain.close()` is idempotent, so reclaim a stale handle here.
+          const alreadyOpen = error !== null && typeof error === 'object'
+            && (error.code === 'already-open' || /already open/.test(String(error.message)));
+          const stale = alreadyOpen ? ctx.storageDomain.get?.(loopDomain.name) : undefined;
+          if (stale === undefined) throw error;
+          ctx.logger?.warn?.('dsh-loop/context: closing a settings domain left open by a previous instance');
+          await stale.close();
+          domain = await openOnce();
+        }
         table = domain.table(SETTINGS_TABLE);
         return domain;
       } catch (error) {
@@ -397,7 +414,7 @@ export function apply(ctx) {
     // `webServer` is optional: mount the routes only in a composition that
     // serves a page, and wait for it through an optional inject so activation
     // order never decides whether the controls get their channel.
-    const disposeRoutes = registerRoutes(ctx, { read, write, ready, getOpenError: () => openError });
+    const routeFiber = registerRoutes(ctx, { read, write, ready, getOpenError: () => openError });
 
     const resetDone = new WeakMap();
 
@@ -423,11 +440,28 @@ export function apply(ctx) {
       return next();
     });
 
-    return () => {
+    return async () => {
       disposePreStep();
       disposeCommand();
-      disposeRoutes?.();
-      void ready.then(domain => domain?.close(), () => undefined);
+      // `ctx.inject` returns a Fiber, not a disposer function. Its own effect
+      // teardown removes the routes; disposing it explicitly keeps the order
+      // deterministic before the storage domain is released.
+      await routeFiber?.dispose?.();
+      // Cordis awaits a returned disposer promise before the Loader starts the
+      // replacement entry. The storage facility reserves a domain name until
+      // its asynchronous close finishes, so this close must be awaited here;
+      // otherwise a quick disable/enable lands on `already-open` and the re-
+      // enabled component serves 503 until the Host is restarted.
+      try {
+        await ready;
+      } catch {
+        // `ready` already records its failure in openError.
+      }
+      try {
+        await domain?.close();
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-loop/context: closing settings storage failed: ${errorText(error)}`);
+      }
     };
   });
 }
