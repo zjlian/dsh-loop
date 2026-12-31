@@ -7,9 +7,12 @@
  *
  * Settings live on the Host. This half reads them with `/context --json` and
  * writes them with `/context budget …` and `/context reset …` through the
- * Session's public command Remote, so no generated Remote client is needed.
- * The registration's inject face hands each occurrence a command runner bound
- * to its Session, the pattern Agent Teams uses for its model-menu pane.
+ * built-in `commands` Remote (`ctx.remote.commands.execute`), which returns
+ * the handler's full result; the Session face's own `command()` only reports
+ * whether the line matched a command. Each call is a real command execution,
+ * so it leaves the same `command/run` row a user typing the line would, which
+ * keeps the UI and the composer on one auditable path. The registration's
+ * inject face hands each occurrence a runner bound to its Session.
  */
 
 const NS = 'dsh-loop'
@@ -249,8 +252,18 @@ function BudgetPopover({ anchor, settings, t, onPick, onClear, onClose }) {
       h('button', { type: 'button', style: styles.link, onClick: onClose }, 'OK')))
 }
 
+/** Shape the `/context --json` payload into the fields the controls read. */
+function parseSettings(text) {
+  const parsed = JSON.parse(text)
+  return {
+    budgetTokens: typeof parsed.budgetTokens === 'number' ? parsed.budgetTokens : null,
+    reset: parsed.reset === true,
+    contextWindow: typeof parsed.contextWindow === 'number' ? parsed.contextWindow : null,
+  }
+}
+
 /** The two controls, one New Session row occurrence. */
-function ContextControls({ sessionId, t, command, reportFailure }) {
+function ContextControls({ sessionId, t, run, reportFailure }) {
   const [settings, setSettings] = React.useState(null)
   const [open, setOpen] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
@@ -258,27 +271,27 @@ function ContextControls({ sessionId, t, command, reportFailure }) {
 
   const refresh = React.useCallback(async () => {
     try {
-      setSettings(await command('/context --json'))
-    } catch {
+      setSettings(parseSettings(await run('/context --json')))
+    } catch (error) {
       // Without the Host component the controls stay inert instead of failing the row.
       setSettings(null)
     }
-  }, [command])
+  }, [run])
 
   React.useEffect(() => { void refresh() }, [refresh, sessionId])
 
-  const run = React.useCallback(async line => {
+  const apply = React.useCallback(async line => {
     if (busy) return
     setBusy(true)
     try {
-      await command(line)
+      await run(line)
       await refresh()
     } catch (error) {
       if (reportFailure) reportFailure(t('failed', { message: error instanceof Error ? error.message : String(error) }))
     } finally {
       setBusy(false)
     }
-  }, [busy, command, refresh, reportFailure, t])
+  }, [busy, refresh, reportFailure, run, t])
 
   if (settings === null) return null
   const budget = settings.budgetTokens
@@ -293,50 +306,51 @@ function ContextControls({ sessionId, t, command, reportFailure }) {
         title: reset ? t('reset.title') : t('budget.title'),
         clearLabel: t('budget.clearTitle'),
         onOpen: () => setOpen(true),
-        onClear: () => { void run('/context budget off') },
+        onClear: () => { void apply('/context budget off') },
       })),
     h(ResetCheckbox, {
       checked: reset,
       disabled: busy,
       label: t('reset.label'),
       title: t('reset.title'),
-      onChange: next => { void run(`/context reset ${next ? 'on' : 'off'}`) },
+      onChange: next => { void apply(`/context reset ${next ? 'on' : 'off'}`) },
     }),
     open
       ? h(BudgetPopover, {
           anchor, settings, t,
-          onPick: tokens => { setOpen(false); void run(`/context budget ${labelOf(tokens)}`) },
-          onClear: () => { setOpen(false); void run('/context budget off') },
+          onPick: tokens => { setOpen(false); void apply(`/context budget ${labelOf(tokens)}`) },
+          onClear: () => { setOpen(false); void apply('/context budget off') },
           onClose: () => setOpen(false),
         })
       : null)
 }
 
 /** Client plugin entry: register the dictionaries and the controls. */
-const inject = ['slots', 'locale', 'sessions']
+const inject = ['slots', 'locale']
 
 function apply(ctx) {
   ctx.effect(() => ctx.locale.register(NS, COPY), 'dsh-loop: dictionaries')
-  ctx.slots.inject('conversation.hero.options', () => ctx.slots.register({
-    name: 'conversation.hero.options',
-    id: 'dsh-loop-context',
-    order: 100,
-    locale: NS,
-    inject: sessionId => {
-      const session = () => ctx.sessions.binding(sessionId) && ctx.sessions.binding(sessionId).session
-      return {
-        command: async line => {
-          const target = session()
-          if (!target) throw new Error('session is not bound')
-          const response = await target.command(line)
+  // The built-in `commands` Remote is a traced `remote:commands` service; inject it
+  // lazily so this plugin stays inactive in compositions that carry no commands.
+  ctx.inject(['remote:commands'], (scope) => {
+    scope.slots.inject('conversation.hero.options', () => scope.slots.register({
+      name: 'conversation.hero.options',
+      id: 'dsh-loop-context',
+      order: 100,
+      locale: NS,
+      inject: (sessionId) => ({
+        run: async (line) => {
+          const response = await scope.remote.commands.execute(sessionId, line, [])
           if (!response.ok) throw new Error((response.error && response.error.message) || 'command failed')
-          const text = (response.value && response.value.text) || ''
-          return line.includes('--json') ? JSON.parse(text) : text
+          const execution = response.value
+          if (execution === undefined) throw new Error('the /context command is not registered on the Host')
+          if (execution.result.kind === 'error') throw new Error(execution.result.text)
+          return execution.result.text || ''
         },
-        reportFailure: message => { ctx.logger.warn(`dsh-loop: ${message}`) },
-      }
-    },
-  }, ContextControls))
+        reportFailure: (message) => { scope.logger.warn(`dsh-loop: ${message}`) },
+      }),
+    }, ContextControls))
+  })
 }
 
 function __dshLoopEntry() {
