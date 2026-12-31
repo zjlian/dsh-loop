@@ -160,6 +160,16 @@ npm test
 
 浏览器半边是纯 JS 片段（`src/client/*.js`）由 `scripts/build-client.mjs` 拼成 Module Loader 格式的 `client.js`，不依赖打包器；React 从页面的模块表取得。
 
+### 改了 `client.js` 之后怎么让它生效
+
+DSH 的 Client 热更新（`dsh-client-hmr`）只在 Web 组合里推送 `rebuilt` 帧；**桌面版（Electron）不消费这条流**，所以改了 `client.js` 之后页面不会自动换模块，Host 侧 `set_plugin` 重组的也只是 Loader 树，不会让浏览器重新拉取 bundle。让新 bundle 生效的正确操作是：
+
+1. `npm run build` 重新生成 `client.js`
+2. 让 Host 重组一次 graph（插件页关闭再打开，或 `set_plugin`）——这会让 Host 重新 stat 并更新该条目的 revision
+3. **刷新页面**（Ctrl+R / F5）
+
+第 3 步是关键：桌面 Host 在启动时把 bundle 读进内存，只有页面刷新才会重新拉 boot graph 并下载新 revision。只做第 2 步不刷新，页面拿到的仍是旧模块。不需要退出重开 DSH。
+
 ## License
 
 MIT
