@@ -47,6 +47,9 @@ const COPY = {
 
 const STEPS = [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]
 
+/** Reads retry while the Host half is still coming up; ~8s covers a storage open. */
+const READ_RETRY_LIMIT = 8
+
 function labelOf(tokens) {
   return tokens >= 1000000 ? `${tokens / 1000000}M` : `${Math.round(tokens / 1000)}K`
 }
@@ -299,22 +302,40 @@ function BudgetPopover({ anchor, settings, t, onPick, onClear, onClose }) {
 
 /** The two controls, one New Session row occurrence. */
 function ContextControls({ sessionId, t, run, reportFailure }) {
-  const [settings, setSettings] = React.useState(null)
+  const [settings, setSettings] = React.useState(undefined)
   const [open, setOpen] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
   const anchor = React.useRef(null)
+  const retryTimer = React.useRef(null)
 
-  const refresh = React.useCallback(async () => {
+  // The Host half registers its route through an optional `webServer` inject and
+  // opens its storage domain asynchronously, so a control mounted right after the
+  // plugin is re-enabled can race ahead of both and read a 404 or 503. Retry with
+  // a growing delay instead of giving up: the first successful read mounts the
+  // controls, and a component that stays mounted keeps the retry alive.
+  const refresh = React.useCallback(async (attempt = 0) => {
     try {
       setSettings(await run('read'))
     } catch (error) {
-      // Without the Host component the controls stay inert instead of failing the row.
-      console.error('[dsh-loop] context controls could not read settings:', error)
-      setSettings(null)
+      if (attempt >= READ_RETRY_LIMIT) {
+        // Without the Host component the controls stay inert instead of failing the row.
+        console.error('[dsh-loop] context controls could not read settings:', error)
+        setSettings(null)
+        return
+      }
+      const delay = Math.min(4000, 150 * 2 ** attempt)
+      const timer = setTimeout(() => { void refresh(attempt + 1) }, delay)
+      retryTimer.current = timer
     }
   }, [run])
 
-  React.useEffect(() => { void refresh() }, [refresh, sessionId])
+  React.useEffect(() => {
+    void refresh()
+    return () => {
+      if (retryTimer.current !== null) clearTimeout(retryTimer.current)
+      retryTimer.current = null
+    }
+  }, [refresh, sessionId])
 
   const apply = React.useCallback(async change => {
     if (busy) return
@@ -329,7 +350,9 @@ function ContextControls({ sessionId, t, run, reportFailure }) {
     }
   }, [busy, reportFailure, run, t])
 
-  if (settings === null) return null
+  // `undefined` is "not read yet": render nothing but stay mounted so the retry
+  // in flight can still land; `null` is "the Host is not there", also nothing.
+  if (settings === undefined || settings === null) return null
   const budget = settings.budgetTokens
   const reset = settings.reset === true
 
