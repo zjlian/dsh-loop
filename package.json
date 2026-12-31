@@ -1,19 +1,22 @@
 {
   "name": "dsh-loop",
-  "version": "0.2.1",
-  "description": "Claude Code-aligned /loop for DeepSeek Harness: cron fixed intervals, model-paced ScheduleWakeup loops, and loop.md autonomous checks.",
+  "version": "0.3.0",
+  "description": "Claude Code-aligned /loop for DeepSeek Harness, plus per-session context budget and reset controls.",
   "private": true,
   "license": "MIT",
   "type": "module",
   "main": "index.js",
   "exports": {
     ".": "./index.js",
+    "./context": "./src/context.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
+    "client.js",
     "src",
     "cordis.patch.yml",
     "locale/*.json",
@@ -22,7 +25,9 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "build": "node scripts/build-client.mjs",
+    "test": "node --test test/*.test.js",
+    "prepublishOnly": "npm run build && npm test"
   },
   "engines": {
     "dsh": ">=0.3.0-rc.4"
@@ -30,6 +35,13 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
     }
   },
   "repository": {
@@ -42,6 +54,7 @@
     "deepseek-harness",
     "loop",
     "schedule",
+    "context",
     "plugin"
   ]
 }

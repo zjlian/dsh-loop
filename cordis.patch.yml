@@ -1,3 +1,7 @@
+# dsh-loop ships two independently switchable components, the way DSH's own
+# bundles do: the /loop commands and the per-session context controls.
 - insert:
     - id: dsh-loop
       name: dsh-loop
+    - id: dsh-loop/context
+      name: dsh-loop/context

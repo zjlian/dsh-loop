@@ -1,0 +1,282 @@
+/**
+ * The `dsh-loop/context` component: a per-session context budget and reset
+ * policy that apply to any session, loop-driven or not.
+ *
+ * Settings are plugin-owned data keyed by Session id in a `storageDomain`
+ * table, which is the sanctioned home for plugin state that is not a Session
+ * fact; nothing is appended to the Session log except the surface replacement
+ * a reset performs. A `agent/pre-step` listener enforces the settings: the
+ * budget triggers DSH's own summarizing compaction once pressure reaches 90%
+ * of it, and the reset policy hides the previous turn before a new one opens
+ * at zero model cost.
+ *
+ * @module dsh-loop/context
+ */
+
+import { randomUUID } from 'node:crypto';
+
+import {
+  CONTEXT_HELP_TEXT,
+  RESET_SOURCE_KIND,
+  budgetLabel,
+  budgetTriggerTokens,
+  contextSettingsEqual,
+  applyContextChange,
+  parseBudget,
+  parseToggle,
+} from './context-policy.js';
+import { selectAnsweredSpan, selectResetSpan } from './context-surface.js';
+
+export const name = 'dsh-loop/context';
+export const inject = ['commands', 'storageDomain', 'tokenMeter'];
+
+/** Storage domain holding one row per Session that carries explicit settings.
+ * Names follow the storage unit rule `/^[a-z][a-z0-9_]*$/`: no hyphens. */
+export const CONTEXT_DOMAIN_NAME = 'dsh_loop';
+const SETTINGS_TABLE = 'context';
+
+const CONTEXT_COMMAND_DESCRIPTION = 'Set this session\'s context budget or per-turn reset policy (DSH extension)';
+const CONTEXT_COMMAND_HINT = 'budget <100K..1M|off> | reset <on|off> | --json';
+
+const RESET_MARKER_TEXT = '[dsh-loop] The previous turn was reset under this session\'s context policy and is no longer part of the model view.';
+
+function success(text) {
+  return { kind: 'success', text };
+}
+
+function failure(text) {
+  return { kind: 'error', text };
+}
+
+function errorText(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isRecord(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Normalize one stored settings row, or report why it is not one. */
+function parseSettingsRow(value) {
+  if (!isRecord(value)) throw new Error('context settings must be an object');
+  if (value.budgetTokens !== undefined && (!Number.isSafeInteger(value.budgetTokens) || value.budgetTokens <= 0)) {
+    throw new Error('budgetTokens must be a positive safe integer');
+  }
+  if (value.reset !== undefined && typeof value.reset !== 'boolean') {
+    throw new Error('reset must be a boolean');
+  }
+  return {
+    ...(value.budgetTokens === undefined ? {} : { budgetTokens: value.budgetTokens }),
+    ...(value.reset === undefined ? {} : { reset: value.reset }),
+  };
+}
+
+/**
+ * The `dsh-loop` storage domain: one `context` table keyed by Session id.
+ * The domain facility only needs a `parse` on each table's value schema, so
+ * this stays free of any schema-library dependency.
+ */
+export const loopDomain = Object.freeze({
+  name: CONTEXT_DOMAIN_NAME,
+  version: 1,
+  tables: {
+    [SETTINGS_TABLE]: { valueSchema: { parse: parseSettingsRow } },
+  },
+});
+
+// The storage backend validates unit and table names against
+// `/^[a-z][a-z0-9_]*$/` at open time; fail here instead so a bad name is a
+// plugin-load error rather than a fatal profile load failure.
+if (!/^[a-z][a-z0-9_]*$/.test(CONTEXT_DOMAIN_NAME) || !/^[a-z][a-z0-9_]*$/.test(SETTINGS_TABLE)) {
+  throw new Error(`dsh-loop/context: "${CONTEXT_DOMAIN_NAME}" or "${SETTINGS_TABLE}" is not a valid storage unit name`);
+}
+
+/** Parse `/context` input into one mutation, a read, or help. */
+export function parseContextCommand(rawInput) {
+  const tokens = String(rawInput ?? '').trim().split(/\s+/).filter(token => token.length > 0);
+  let json = false;
+  const args = tokens.filter(token => {
+    if (token === '--json') { json = true; return false; }
+    return true;
+  });
+  if (args.length === 0) return { kind: 'show', json };
+  const [head, ...rest] = args;
+  const value = rest.join(' ').trim();
+  switch (head.toLowerCase()) {
+    case 'help':
+    case '--help':
+    case '-h':
+    case '?':
+      return { kind: 'help', json };
+    case 'budget':
+      return { kind: 'set', json, change: { budgetTokens: parseBudget(value) } };
+    case 'reset':
+      return { kind: 'set', json, change: { reset: parseToggle(value) } };
+    case 'off':
+    case 'clear':
+    case 'default':
+      return { kind: 'set', json, change: { budgetTokens: null, reset: null } };
+    default:
+      throw new Error(`Usage: /context ${CONTEXT_COMMAND_HINT}. Use /context help for details.`);
+  }
+}
+
+/** Plain settings value a UI or a command reads. */
+export function settingsView(settings, contextWindow) {
+  return {
+    budgetTokens: settings?.budgetTokens ?? null,
+    budgetLabel: settings?.budgetTokens === undefined ? null : budgetLabel(settings.budgetTokens),
+    triggerTokens: settings?.budgetTokens === undefined ? null : budgetTriggerTokens(settings),
+    reset: settings?.reset === true,
+    contextWindow: contextWindow ?? null,
+  };
+}
+
+/** Human-readable description for the `/context` command output. */
+export function describeSettings(settings, contextWindow) {
+  const view = settingsView(settings, contextWindow);
+  const lines = ['Context settings for this session:'];
+  lines.push(view.budgetTokens === null
+    ? `- Budget: model default${view.contextWindow === null ? '' : ` (${budgetLabel(view.contextWindow)})`}`
+    : `- Budget: ${view.budgetLabel} (compacts at ~${budgetLabel(view.triggerTokens)})`);
+  lines.push(`- Reset previous turn: ${view.reset ? 'on' : 'off'}`);
+  return lines.join('\n');
+}
+
+/** Append the marker that replaces the previous turn on the surface.
+ * A surface replacement must name every node it shadows in `sourceEventSeqs`,
+ * the same rule DSH's own compaction checkpoint follows. */
+export function appendResetMarker(session) {
+  const span = selectResetSpan(session);
+  if (span === null) return null;
+  const message = {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text: RESET_MARKER_TEXT }],
+    source: { kind: RESET_SOURCE_KIND },
+  };
+  const event = session.append('user/message', message, {
+    surfaceOp: { op: 'replace', startSeq: span.startSeq, endSeq: span.endSeq },
+    sourceEventSeqs: span.shadowedSeqs,
+  });
+  return { seq: event.seq, startSeq: span.startSeq, endSeq: span.endSeq, shadowedSeqs: span.shadowedSeqs };
+}
+
+/** Run the budget-driven compaction over the answered history. */
+export async function compactToBudget(ctx, agent, settings, signal) {
+  const trigger = budgetTriggerTokens(settings);
+  if (trigger === undefined) return null;
+  const pressure = ctx.tokenMeter.contextPressure(agent.session);
+  if (pressure.pressureTokens === undefined || pressure.pressureTokens < trigger) return null;
+  const span = selectAnsweredSpan(agent.session);
+  if (span === null) return null;
+  const compaction = ctx.get('compaction');
+  if (compaction === undefined) return null;
+  return await compaction.compactRegion(span.startSeq, span.endSeq, agent, signal);
+}
+
+/** Register the component on a Host Context. */
+export function apply(ctx) {
+  ctx.effect(() => {
+    let table;
+    let openError;
+    // A storage failure degrades this component (commands report it, the
+    // pre-step policy stays out of the way) instead of failing the profile.
+    const ready = (async () => {
+      try {
+        const domain = await ctx.storageDomain.open(loopDomain);
+        table = domain.table(SETTINGS_TABLE);
+        return domain;
+      } catch (error) {
+        openError = error instanceof Error ? error : new Error(String(error));
+        ctx.logger?.warn?.(`dsh-loop/context: settings storage unavailable: ${errorText(error)}`);
+        return undefined;
+      }
+    })();
+
+    const settingsOf = sessionId => table?.get(sessionId) ?? undefined;
+
+    /** Capacity of the model the session routes to, for the "model default" line; `null` when unknown. */
+    const contextWindowOf = async agent => {
+      const llm = ctx.get('llm');
+      const header = agent.session.requestHeader();
+      const target = header?.config ?? (agent.options.provider !== undefined && agent.options.model !== undefined
+        ? agent.options
+        : undefined);
+      if (llm === undefined || target === undefined) return null;
+      try {
+        const info = await llm.resolveModelInfo(target.provider, target.model);
+        return info.context?.contextWindow ?? null;
+      } catch {
+        return null;
+      }
+    };
+
+    const disposeCommand = ctx.commands.register({
+      name: 'context',
+      description: CONTEXT_COMMAND_DESCRIPTION,
+      input: { hint: CONTEXT_COMMAND_HINT },
+      async handler(invocation) {
+        await ready;
+        if (openError !== undefined) {
+          return failure(`Context settings are unavailable: ${openError.message}`);
+        }
+        const agent = invocation.agent;
+        const sessionId = agent.session.id;
+        const current = settingsOf(sessionId);
+        let parsed;
+        try {
+          parsed = parseContextCommand(invocation.rawInput);
+        } catch (error) {
+          return failure(errorText(error));
+        }
+        if (parsed.kind === 'help') return success(CONTEXT_HELP_TEXT);
+        const window = await contextWindowOf(agent);
+        let next = current;
+        if (parsed.kind === 'set') {
+          next = applyContextChange(current, parsed.change);
+          if (!contextSettingsEqual(current, next)) {
+            if (next === undefined) await table.delete(sessionId);
+            else await table.put(sessionId, next);
+          }
+        }
+        if (parsed.json) return success(JSON.stringify(settingsView(next, window)));
+        return success(parsed.kind === 'set' && contextSettingsEqual(current, next)
+          ? `No change.\n${describeSettings(next, window)}`
+          : describeSettings(next, window));
+      },
+    });
+
+    const resetDone = new WeakMap();
+
+    const disposePreStep = ctx.on('agent/pre-step', async ({ agent, step, turn, signal }, next) => {
+      await ready;
+      if (openError !== undefined) return next();
+      const settings = settingsOf(agent.session.id);
+      if (settings === undefined) return next();
+      try {
+        if (settings.reset === true && step === 1) {
+          const done = resetDone.get(agent);
+          if (done === undefined || done.turn !== turn || done.generation !== agent.session.surface.replaceGeneration) {
+            const marker = appendResetMarker(agent.session);
+            if (marker !== null) resetDone.set(agent, { turn, generation: agent.session.surface.replaceGeneration });
+          }
+        }
+        if (settings.budgetTokens !== undefined) {
+          await compactToBudget(ctx, agent, settings, signal);
+        }
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-loop/context: pre-step policy failed: ${errorText(error)}; continuing the turn`);
+      }
+      return next();
+    });
+
+    return () => {
+      disposePreStep();
+      disposeCommand();
+      void ready.then(domain => domain?.close(), () => undefined);
+    };
+  });
+}
+
+export { CONTEXT_HELP_TEXT, RESET_SOURCE_KIND };

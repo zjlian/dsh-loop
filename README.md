@@ -1,8 +1,9 @@
 # dsh-loop
 
-为 DeepSeek Harness（DSH）提供与 Claude Code 对齐的 `/loop`：支持固定 cron 间隔、由模型自主选下一次延迟的动态循环、默认自主巡检、`.claude/loop.md`，以及 `ScheduleWakeup` 工具和 30 天过期。
+为 DeepSeek Harness（DSH）提供两个可独立开关的组件：
 
-当前对齐基准：Claude Code `2.1.358` 的 `/loop` 语义、`ScheduleWakeup` 契约和内置提示词。
+- **`dsh-loop`**：与 Claude Code 对齐的 `/loop`。支持固定 cron 间隔、由模型自主选下一次延迟的动态循环、默认自主巡检、`.claude/loop.md`，以及 `ScheduleWakeup` 工具和 30 天过期。当前对齐基准：Claude Code `2.1.358` 的 `/loop` 语义、`ScheduleWakeup` 契约和内置提示词。
+- **`dsh-loop/context`**：会话级上下文长度与每轮重置。对任何会话生效，不限于 loop；在 DSH 插件页可以和 `/loop` 分开开关。
 
 ## 功能
 
@@ -89,6 +90,30 @@ Claude Code 没有 `/loop list/stop` 子命令，所以本插件把它们放在�
 
 `<id>` 可用列表中的 8 位短 ID，也可用完整 `schedule-...` ID。管理命令删除的是未来调度；已经进入队列或正在执行的那一轮可能继续完成。
 
+## 上下文长度与每轮重置（`dsh-loop/context`）
+
+新建会话行的右端（工作区、预设控件之后）有两个控件：
+
+| 控件 | 行为 |
+|---|---|
+| **上下文长度** | 默认灰字虚线，表示使用模型提供商配置的窗口。点击弹出十挡位横向滑条（100K … 1M）；选定后变成蓝色标签显示当前值，右侧带 `×` 可取消恢复默认 |
+| **每轮重置** | 复选框。勾选后每个新回合开始前，上一回合整段从模型视图移除，模型只看到系统提示和当前消息 |
+
+两者相互独立：只选长度、只勾重置、都选、都不选都可以。都选时**回合内**到达预算仍走 DSH 原生摘要压缩（保证本轮任务靠谱完成），**回合之间**则直接清零。勾选重置后长度标签置灰，因为重置不使用长度限制。
+
+设置按会话保存在插件的 storage domain（`dsh_loop`），Host 重启后保留；不写入会话日志，只在使用重置时写一条带 `surfaceOp: replace` 的标记消息。
+
+也可以用命令控制：
+
+```text
+ /context                     查看当前设置
+/context budget 300K         设置预算（100K … 1M，或 off 恢复默认）
+/context reset on            开启每轮重置（off 关闭）
+ /context --json             机器可读输出，供 UI 使用
+```
+
+预算的触发点是预算的 90%：会话压力到达后调用 DSH 自己的 `compactRegion` 做摘要压缩，比模型窗口的默认阈值更早。它不会缩小模型实际能接受的窗口；单条超大的工具结果仍可能超过预算，由 DSH 的溢出恢复兜底。
+
 ## 30 天过期
 
 插件加载时、以及每次创建/更新循环后会重算最近过期时间；到期任务用 `schedule.edit(action: "delete")` 删除。DSH `schedule` 本身没有过期字段，这个生命周期由插件维护；Host 进程需在运行才能执行清理。
@@ -102,11 +127,11 @@ git clone https://github.com/zjlian/dsh-loop.git
 plugin_manager install_bundle target="<absolute path to dsh-loop>"
 ```
 
-依赖已启用的 `commands`、`schedule`、`tools` 服务。安装或更新后调用 `set_plugin` 重载即可生效。
+`dsh-loop` 依赖已启用的 `commands`、`schedule`、`tools` 服务；`dsh-loop/context` 依赖 `commands`、`storageDomain`、`tokenMeter`，压缩时可选使用 `compaction`。安装或更新后调用 `set_plugin` 重载即可生效。
 
 ## 兼容性
 
-`engines.dsh` 声明为 `>=0.3.0-rc.4`，不锁定具体发布版本。插件只依赖 DSH 的公共 Host 扩展点（`commands`、`schedule`、`tools` 和 Agent 的 `followup`），不导入 DSH 内部包；如果未来的 DSH 破坏了这些插件 API，再按升级指南适配。
+`engines.dsh` 声明为 `>=0.3.0-rc.4`，不锁定具体发布版本。插件只依赖 DSH 的公共 Host 扩展点（`commands`、`schedule`、`tools`、`storageDomain`、`tokenMeter`、`compaction` 和 Agent 的 `followup`），不导入 DSH 内部包；如果未来的 DSH 破坏了这些插件 API，再按升级指南适配。
 
 ## 与 Claude Code 的边界
 
@@ -127,10 +152,13 @@ plugin_manager install_bundle target="<absolute path to dsh-loop>"
 ```powershell
 git clone https://github.com/zjlian/dsh-loop.git
 cd dsh-loop
+npm run build   # 重新生成 client.js（改 src/client/*.js 后需要）
 npm test
 ```
 
-测试覆盖 Claude 解析与 cron 取整、`loop.md` 查找与截断、固定立即执行/tick 提示、动态初始提示、`ScheduleWakeup` 创建/复用/夹取/停止/校验、`/loops` 管理、旧任务迁移和 30 天过期。
+测试覆盖 Claude 解析与 cron 取整、`loop.md` 查找与截断、固定立即执行/tick 提示、动态初始提示、`ScheduleWakeup` 创建/复用/夹取/停止/校验、`/loops` 管理、旧任务迁移和 30 天过期，以及上下文组件的预算解析、`/context` 命令、表面区间选择（工具调用配对平衡）、重置标记写入与幂等。
+
+浏览器半边是纯 JS 片段（`src/client/*.js`）由 `scripts/build-client.mjs` 拼成 Module Loader 格式的 `client.js`，不依赖打包器；React 从页面的模块表取得。
 
 ## License
 
