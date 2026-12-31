@@ -2,13 +2,17 @@
  * The `dsh-loop/context` component: a per-session context budget and reset
  * policy that apply to any session, loop-driven or not.
  *
- * Settings are plugin-owned data keyed by Session id in a `storageDomain`
- * table, which is the sanctioned home for plugin state that is not a Session
- * fact; nothing is appended to the Session log except the surface replacement
- * a reset performs. A `agent/pre-step` listener enforces the settings: the
- * budget triggers DSH's own summarizing compaction once pressure reaches 90%
- * of it, and the reset policy hides the previous turn before a new one opens
- * at zero model cost.
+ * Settings are plugin-owned rows in a `storageDomain` table keyed by Session
+ * id, the sanctioned home for plugin state that is not a Session fact; nothing
+ * is appended to the Session log except the surface replacement a reset
+ * performs. A `agent/pre-step` listener enforces them: the budget triggers
+ * DSH's own summarizing compaction once pressure reaches 90% of it, and the
+ * reset policy hides the previous turn before a new one opens at zero cost.
+ *
+ * Two write surfaces reach the same store: the `/context` command for the
+ * composer and the model, and two owner-only HTTP routes for the browser
+ * controls, the channel dsh-tailnet uses for its own settings. The routes are
+ * registered only when the composition mounts a `webServer`.
  *
  * @module dsh-loop/context
  */
@@ -35,10 +39,18 @@ export const inject = ['commands', 'storageDomain', 'tokenMeter'];
 export const CONTEXT_DOMAIN_NAME = 'dsh_loop';
 const SETTINGS_TABLE = 'context';
 
+/** HTTP routes the browser controls use; owner-only, same policy as dsh-tailnet. */
+export const ROUTES = Object.freeze({
+  read: '/__dsh_loop/context',
+  write: '/__dsh_loop/context',
+});
+
 const CONTEXT_COMMAND_DESCRIPTION = 'Set this session\'s context budget or per-turn reset policy (DSH extension)';
 const CONTEXT_COMMAND_HINT = 'budget <100K..1M|off> | reset <on|off> | --json';
 
 const RESET_MARKER_TEXT = '[dsh-loop] The previous turn was reset under this session\'s context policy and is no longer part of the model view.';
+
+const MAX_BODY_BYTES = 64 * 1024;
 
 function success(text) {
   return { kind: 'success', text };
@@ -72,7 +84,7 @@ function parseSettingsRow(value) {
 }
 
 /**
- * The `dsh-loop` storage domain: one `context` table keyed by Session id.
+ * The `dsh_loop` storage domain: one `context` table keyed by Session id.
  * The domain facility only needs a `parse` on each table's value schema, so
  * this stays free of any schema-library dependency.
  */
@@ -143,6 +155,24 @@ export function describeSettings(settings, contextWindow) {
   return lines.join('\n');
 }
 
+/** Validate one route body into a settings change; `null` fields clear. */
+export function parseRouteChange(body) {
+  if (!isRecord(body)) throw new Error('body must be a JSON object');
+  const change = {};
+  if (body.budgetTokens !== undefined) {
+    if (body.budgetTokens === null) change.budgetTokens = null;
+    else if (Number.isSafeInteger(body.budgetTokens) && body.budgetTokens > 0) change.budgetTokens = body.budgetTokens;
+    else throw new Error('budgetTokens must be a positive safe integer or null');
+  }
+  if (body.reset !== undefined) {
+    if (typeof body.reset === 'boolean') change.reset = body.reset;
+    else if (body.reset === null) change.reset = null;
+    else throw new Error('reset must be a boolean or null');
+  }
+  if (Object.keys(change).length === 0) throw new Error('body must set budgetTokens or reset');
+  return change;
+}
+
 /** Append the marker that replaces the previous turn on the surface.
  * A surface replacement must name every node it shadows in `sourceEventSeqs`,
  * the same rule DSH's own compaction checkpoint follows. */
@@ -175,6 +205,109 @@ export async function compactToBudget(ctx, agent, settings, signal) {
   return await compaction.compactRegion(span.startSeq, span.endSeq, agent, signal);
 }
 
+function sendJson(res, status, payload) {
+  if (res.headersSent) return;
+  res.statusCode = status;
+  res.setHeader('content-type', 'application/json; charset=utf-8');
+  res.setHeader('cache-control', 'no-store');
+  res.setHeader('x-content-type-options', 'nosniff');
+  res.end(JSON.stringify(payload));
+}
+
+function sendRouteError(res, status, code, message) {
+  sendJson(res, status, { error: { code, message } });
+}
+
+/** Read a request body up to `maxBytes`; `null` when it exceeded the cap. */
+async function readBoundedBody(req, maxBytes = MAX_BODY_BYTES) {
+  const chunks = [];
+  let size = 0;
+  let tooLarge = false;
+  for await (const chunk of req) {
+    if (tooLarge) continue;
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buffer.byteLength;
+    if (size > maxBytes) { tooLarge = true; chunks.length = 0; continue; }
+    chunks.push(buffer);
+  }
+  return tooLarge ? null : Buffer.concat(chunks, size).toString('utf8');
+}
+
+function isOwner(peer) {
+  return peer?.principal?.kind === 'owner';
+}
+
+/**
+ * Owner-only HTTP routes for the browser controls:
+ *   GET  /__dsh_loop/context?sessionId=…  -> settings view
+ *   POST /__dsh_loop/context {sessionId, budgetTokens?, reset?} -> settings view
+ */
+export function registerRoutes(ctx, { read, write, ready, getOpenError }) {
+  const handler = async (req, res, peer) => {
+    try {
+      if (!isOwner(peer)) {
+        sendRouteError(res, 403, 'forbidden', 'Owner access required.');
+        return;
+      }
+      const url = new URL(req.url, 'http://dsh.local');
+      if (req.method === 'GET' || req.method === 'POST') {
+        await ready;
+        const openError = getOpenError();
+        if (openError !== undefined) {
+          sendRouteError(res, 503, 'unavailable', openError.message);
+          return;
+        }
+      }
+      if (req.method === 'GET') {
+        const sessionId = url.searchParams.get('sessionId');
+        if (sessionId === null || sessionId.length === 0) {
+          sendRouteError(res, 400, 'bad-request', 'sessionId is required.');
+          return;
+        }
+        sendJson(res, 200, await read(sessionId));
+        return;
+      }
+      if (req.method === 'POST') {
+        const text = await readBoundedBody(req);
+        if (text === null) {
+          sendRouteError(res, 413, 'too-large', 'Body exceeds the 64 KiB limit.');
+          return;
+        }
+        let body;
+        try {
+          body = JSON.parse(text);
+        } catch {
+          sendRouteError(res, 400, 'bad-request', 'Body must be JSON.');
+          return;
+        }
+        if (!isRecord(body) || typeof body.sessionId !== 'string' || body.sessionId.length === 0) {
+          sendRouteError(res, 400, 'bad-request', 'sessionId is required.');
+          return;
+        }
+        let change;
+        try {
+          change = parseRouteChange(body);
+        } catch (error) {
+          sendRouteError(res, 400, 'bad-request', errorText(error));
+          return;
+        }
+        sendJson(res, 200, await write(body.sessionId, change));
+        return;
+      }
+      res.setHeader('allow', 'GET, POST');
+      sendRouteError(res, 405, 'method-not-allowed', 'Only GET and POST are allowed for this route.');
+    } catch (error) {
+      sendRouteError(res, 500, 'internal-error', errorText(error));
+    }
+  };
+  // The route lives inside an optional `webServer` inject: the effect resolves
+  // when that service appears and unwinds when it leaves.
+  return ctx.inject(['webServer'], (scope) => scope.effect(
+    () => scope.webServer.register({ kind: 'exact', path: ROUTES.read, auth: 'required', handler }),
+    `dsh-loop/context: ${ROUTES.read}`,
+  ));
+}
+
 /** Register the component on a Host Context. */
 export function apply(ctx) {
   ctx.effect(() => {
@@ -196,20 +329,37 @@ export function apply(ctx) {
 
     const settingsOf = sessionId => table?.get(sessionId) ?? undefined;
 
-    /** Capacity of the model the session routes to, for the "model default" line; `null` when unknown. */
-    const contextWindowOf = async agent => {
+    /** Capacity of the model a Session routes to, for the "model default" line; `null` when unknown. */
+    const contextWindowOf = async sessionId => {
       const llm = ctx.get('llm');
-      const header = agent.session.requestHeader();
-      const target = header?.config ?? (agent.options.provider !== undefined && agent.options.model !== undefined
+      if (llm === undefined) return null;
+      const session = ctx.get('sessions')?.get(sessionId);
+      const agent = ctx.get('agents')?.get(sessionId);
+      const header = session?.requestHeader();
+      const target = header?.config ?? (agent?.options.provider !== undefined && agent.options.model !== undefined
         ? agent.options
         : undefined);
-      if (llm === undefined || target === undefined) return null;
+      if (target === undefined) return null;
       try {
         const info = await llm.resolveModelInfo(target.provider, target.model);
         return info.context?.contextWindow ?? null;
       } catch {
         return null;
       }
+    };
+
+    /** One read path for the command and the route. */
+    const read = async sessionId => settingsView(settingsOf(sessionId), await contextWindowOf(sessionId));
+
+    /** One write path for the command and the route. */
+    const write = async (sessionId, change) => {
+      const current = settingsOf(sessionId);
+      const next = applyContextChange(current, change);
+      if (!contextSettingsEqual(current, next)) {
+        if (next === undefined) await table.delete(sessionId);
+        else await table.put(sessionId, next);
+      }
+      return { changed: !contextSettingsEqual(current, next), view: await read(sessionId) };
     };
 
     const disposeCommand = ctx.commands.register({
@@ -221,9 +371,7 @@ export function apply(ctx) {
         if (openError !== undefined) {
           return failure(`Context settings are unavailable: ${openError.message}`);
         }
-        const agent = invocation.agent;
-        const sessionId = agent.session.id;
-        const current = settingsOf(sessionId);
+        const sessionId = invocation.agent.session.id;
         let parsed;
         try {
           parsed = parseContextCommand(invocation.rawInput);
@@ -231,21 +379,25 @@ export function apply(ctx) {
           return failure(errorText(error));
         }
         if (parsed.kind === 'help') return success(CONTEXT_HELP_TEXT);
-        const window = await contextWindowOf(agent);
-        let next = current;
+        let result = { changed: false, view: await read(sessionId) };
         if (parsed.kind === 'set') {
-          next = applyContextChange(current, parsed.change);
-          if (!contextSettingsEqual(current, next)) {
-            if (next === undefined) await table.delete(sessionId);
-            else await table.put(sessionId, next);
+          try {
+            result = await write(sessionId, parsed.change);
+          } catch (error) {
+            return failure(`Could not save the context settings: ${errorText(error)}`);
           }
         }
-        if (parsed.json) return success(JSON.stringify(settingsView(next, window)));
-        return success(parsed.kind === 'set' && contextSettingsEqual(current, next)
-          ? `No change.\n${describeSettings(next, window)}`
-          : describeSettings(next, window));
+        if (parsed.json) return success(JSON.stringify(result.view));
+        return success(parsed.kind === 'set' && !result.changed
+          ? `No change.\n${describeSettings(settingsOf(sessionId), result.view.contextWindow)}`
+          : describeSettings(settingsOf(sessionId), result.view.contextWindow));
       },
     });
+
+    // `webServer` is optional: mount the routes only in a composition that
+    // serves a page, and wait for it through an optional inject so activation
+    // order never decides whether the controls get their channel.
+    const disposeRoutes = registerRoutes(ctx, { read, write, ready, getOpenError: () => openError });
 
     const resetDone = new WeakMap();
 
@@ -274,6 +426,7 @@ export function apply(ctx) {
     return () => {
       disposePreStep();
       disposeCommand();
+      disposeRoutes?.();
       void ready.then(domain => domain?.close(), () => undefined);
     };
   });
