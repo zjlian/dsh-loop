@@ -8,10 +8,10 @@ window.__ModuleLoader__.load({
     /* ---- src/client/context-controls.js ---- */
     /* dsh-loop browser half: the New Session row's context-budget controls.
      *
-     * Two controls in `conversation.hero.options`, the compact options area after
-     * the workspace and preset chips: a budget chip that is a quiet dashed outline
-     * until a budget is chosen and then a primary-colored tag with an inline clear
-     * button, opening a ten-step slider popover; and a "reset each turn" checkbox.
+     * Two controls in `conversation.hero.options`, the compact options area of the
+     * New Session row: a budget chip that is a quiet dashed outline until a budget
+     * is chosen and then a primary-colored tag with an inline clear button,
+     * opening a ten-step slider popover; and a "reset each turn" checkbox.
      *
      * Settings live on the Host. This half reads and writes them through two
      * owner-only HTTP routes the Host half registers on the WebServer
@@ -61,12 +61,19 @@ window.__ModuleLoader__.load({
 
     const TOKEN = (name, fallback) => `var(${name}, ${fallback})`
 
+    /** Row geometry shared by both controls so they sit on one baseline. */
+    const CONTROL_HEIGHT = 28
+
     const styles = {
+      wrap: {
+        display: 'inline-flex', alignItems: 'center', gap: 10, height: CONTROL_HEIGHT,
+      },
       chip: {
-        display: 'inline-flex', alignItems: 'center', gap: 4, height: 28, padding: '0 10px',
-        borderRadius: 8, fontSize: 13, lineHeight: '20px', fontFamily: 'inherit', cursor: 'pointer',
+        display: 'inline-flex', alignItems: 'center', gap: 4, height: 26, padding: '0 9px',
+        borderRadius: 7, fontSize: 12.5, lineHeight: '26px', fontFamily: 'inherit', cursor: 'pointer',
         whiteSpace: 'nowrap', border: '1px dashed ' + TOKEN('--dsw-alias-border-l3', 'rgba(128,128,128,.45)'),
         background: 'transparent', color: TOKEN('--dsw-alias-label-caption', '#8a8f98'),
+        boxSizing: 'border-box',
       },
       chipSet: {
         borderStyle: 'solid',
@@ -74,57 +81,54 @@ window.__ModuleLoader__.load({
         background: TOKEN('--dsw-alias-state-business-primary-bg', 'rgba(65,118,230,.10)'),
         color: TOKEN('--dsw-alias-state-business-primary', '#4176e6'),
       },
-      chipDisabled: { opacity: 0.55, cursor: 'default' },
+      chipDisabled: { opacity: 0.5, cursor: 'default' },
       clear: {
-        display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 18, height: 18,
-        padding: 0, border: 0, borderRadius: 5, background: 'transparent', color: 'inherit',
-        fontSize: 15, lineHeight: 1, cursor: 'pointer',
+        display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 16, height: 16,
+        padding: 0, border: 0, borderRadius: 4, background: 'transparent', color: 'inherit',
+        fontSize: 14, lineHeight: 1, cursor: 'pointer', fontFamily: 'inherit',
       },
       checkbox: {
-        display: 'inline-flex', alignItems: 'center', gap: 6, height: 28, fontSize: 13,
+        display: 'inline-flex', alignItems: 'center', gap: 6, height: 26, fontSize: 12.5,
         color: TOKEN('--dsw-alias-label-primary', 'inherit'), cursor: 'pointer', userSelect: 'none',
+        lineHeight: '26px',
       },
       box: {
-        appearance: 'none', width: 15, height: 15, margin: 0, display: 'grid', placeContent: 'center',
-        border: '0.5px solid ' + TOKEN('--dsw-alias-border-l4', 'rgba(128,128,128,.5)'), borderRadius: 4,
+        appearance: 'none', WebkitAppearance: 'none', width: 14, height: 14, margin: 0, flex: 'none',
+        display: 'grid', placeContent: 'center', boxSizing: 'border-box',
+        border: '1px solid ' + TOKEN('--dsw-alias-border-l4', 'rgba(128,128,128,.5)'), borderRadius: 4,
         background: TOKEN('--dsw-alias-bg-layer-1', 'transparent'), cursor: 'inherit',
       },
       boxChecked: {
         borderColor: TOKEN('--dsw-alias-button-primary-fill', '#222'),
         background: TOKEN('--dsw-alias-button-primary-fill', '#222'),
       },
-      check: { width: 10, height: 10, visibility: 'hidden', color: TOKEN('--dsw-alias-label-primary-foreground', '#fff') },
+      check: { width: 10, height: 10, visibility: 'hidden', color: TOKEN('--dsw-alias-label-primary-foreground', '#fff'), display: 'block' },
       popover: {
-        position: 'fixed', zIndex: 1000, width: 320, padding: '14px 16px 12px', borderRadius: 12,
+        position: 'fixed', zIndex: 1000, width: 316, padding: '14px 16px 10px', borderRadius: 12,
         border: '0.5px solid ' + TOKEN('--dsw-alias-border-l3', 'rgba(128,128,128,.35)'),
         background: TOKEN('--dsw-alias-bg-layer-2', '#fff'), boxShadow: '0 8px 28px rgba(0,0,0,.18)',
         color: TOKEN('--dsw-alias-label-primary', 'inherit'), fontFamily: 'inherit',
       },
-      title: { margin: '0 0 2px', fontSize: 13, fontWeight: 500 },
-      sub: { margin: '0 0 12px', fontSize: 12, color: TOKEN('--dsw-alias-label-caption', '#8a8f98') },
-      value: { fontSize: 20, fontWeight: 500, margin: '0 0 8px', display: 'flex', alignItems: 'baseline', gap: 8 },
-      track: { position: 'relative', height: 28, display: 'flex', alignItems: 'center' },
+      title: { margin: '0 0 2px', fontSize: 13, fontWeight: 500, lineHeight: '18px' },
+      sub: { margin: '0 0 10px', fontSize: 12, color: TOKEN('--dsw-alias-label-caption', '#8a8f98'), lineHeight: '16px' },
+      value: { fontSize: 20, fontWeight: 500, margin: '0 0 6px', lineHeight: '26px', display: 'flex', alignItems: 'baseline', gap: 8 },
+      track: { position: 'relative', height: 24, display: 'flex', alignItems: 'center' },
       rail: {
-        position: 'absolute', left: 0, right: 0, top: 11, height: 6, borderRadius: 3,
+        position: 'absolute', left: 9, right: 9, top: 9, height: 6, borderRadius: 3,
         background: TOKEN('--dsw-alias-bg-layer-3', 'rgba(128,128,128,.25)'), pointerEvents: 'none',
       },
       fill: {
-        position: 'absolute', left: 0, top: 11, height: 6, borderRadius: 3,
+        position: 'absolute', left: 9, top: 9, height: 6, borderRadius: 3,
         background: TOKEN('--dsw-alias-state-business-primary', '#4176e6'), pointerEvents: 'none',
+        transition: 'width 60ms ease-out',
       },
       range: {
-        position: 'relative', width: '100%', height: 28, margin: 0, appearance: 'none',
-        background: 'transparent', cursor: 'pointer',
-      },
-      thumb: {
-        appearance: 'none', width: 18, height: 18, borderRadius: '50%',
-        background: TOKEN('--dsw-alias-bg-layer-2', '#fff'),
-        border: '1px solid ' + TOKEN('--dsw-alias-border-l3', 'rgba(128,128,128,.35)'),
-        boxShadow: '0 1px 4px rgba(0,0,0,.2)',
+        position: 'relative', width: '100%', height: 24, margin: 0, padding: 0,
+        appearance: 'none', WebkitAppearance: 'none', background: 'transparent', cursor: 'pointer',
       },
       ticks: {
-        display: 'flex', justifyContent: 'space-between', margin: '4px 0 10px', fontSize: 11,
-        color: TOKEN('--dsw-alias-label-caption', '#8a8f98'),
+        display: 'flex', justifyContent: 'space-between', padding: '0 2px', margin: '2px 0 10px', fontSize: 11,
+        color: TOKEN('--dsw-alias-label-caption', '#8a8f98'), lineHeight: '14px',
       },
       footer: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 },
       link: {
@@ -133,14 +137,27 @@ window.__ModuleLoader__.load({
       },
     }
 
-    /** Native slider thumbs cannot be styled inline; install the one stylesheet the popover needs. */
-    function mountThumbStyle() {
+    /** Pseudo-elements cannot be styled inline; this is the one stylesheet the popover needs.
+     * The thumb is 18px and the track 24px tall, so the thumb's top margin centers it on the rail. */
+    const RANGE_CSS = [
+      '[data-dsh-loop-range]{-webkit-appearance:none;appearance:none;background:transparent;margin:0;padding:0}',
+      '[data-dsh-loop-range]:focus{outline:none}',
+      '[data-dsh-loop-range]:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6);outline-offset:4px;border-radius:6px}',
+      '[data-dsh-loop-range]::-webkit-slider-runnable-track{-webkit-appearance:none;appearance:none;height:24px;background:transparent}',
+      '[data-dsh-loop-range]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:18px;height:18px;margin-top:3px;border-radius:50%;',
+      'background:var(--dsw-alias-bg-layer-2,#fff);border:1.5px solid var(--dsw-alias-state-business-primary,#4176e6);',
+      'box-shadow:0 1px 4px rgba(0,0,0,.2);cursor:grab;transition:transform 60ms ease-out}',
+      '[data-dsh-loop-range]:active::-webkit-slider-thumb{cursor:grabbing;transform:scale(1.1)}',
+      '[data-dsh-loop-range]::-moz-range-track{height:6px;border-radius:3px;background:transparent}',
+      '[data-dsh-loop-range]::-moz-range-thumb{width:18px;height:18px;border:1.5px solid var(--dsw-alias-state-business-primary,#4176e6);',
+      'border-radius:50%;background:var(--dsw-alias-bg-layer-2,#fff);box-shadow:0 1px 4px rgba(0,0,0,.2);cursor:grab}',
+    ].join('\n')
+
+    function mountRangeStyle() {
       if (typeof document === 'undefined' || document.getElementById('dsh-loop-range-style') !== null) return
-      const rules = Object.entries(styles.thumb)
-        .map(([key, value]) => `${key.replace(/[A-Z]/g, match => `-${match.toLowerCase()}`)}:${value}`).join(';')
       const style = document.createElement('style')
       style.id = 'dsh-loop-range-style'
-      style.textContent = `[data-dsh-loop-range]::-webkit-slider-thumb{${rules};appearance:none}[data-dsh-loop-range]::-moz-range-thumb{${rules}}`
+      style.textContent = RANGE_CSS
       document.head.appendChild(style)
     }
 
@@ -169,18 +186,21 @@ window.__ModuleLoader__.load({
         style: { ...styles.checkbox, ...(disabled ? { opacity: 0.55, cursor: 'default' } : {}) },
         title,
       },
-        h('input', {
-          type: 'checkbox', checked, disabled,
+        h('span', {
           style: { ...styles.box, ...(checked ? styles.boxChecked : {}) },
-          onChange: event => onChange(event.target.checked),
-        }),
-        h('svg', {
+          'aria-hidden': 'true',
+        }, h('svg', {
           style: { ...styles.check, ...(checked ? { visibility: 'visible' } : {}) },
           viewBox: '0 0 12 12', 'aria-hidden': 'true',
         }, h('path', {
           d: 'M2.5 6.5l2.5 2.5 4.5-5', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6,
           strokeLinecap: 'round', strokeLinejoin: 'round',
-        })),
+        }))),
+        h('input', {
+          type: 'checkbox', checked, disabled,
+          style: { position: 'absolute', opacity: 0, width: 1, height: 1, margin: 0, pointerEvents: 'none' },
+          onChange: event => onChange(event.target.checked),
+        }),
         label)
     }
 
@@ -202,11 +222,11 @@ window.__ModuleLoader__.load({
       const [position, setPosition] = React.useState({ left: -9999, top: -9999 })
 
       React.useLayoutEffect(() => {
-        mountThumbStyle()
+        mountRangeStyle()
         const place = () => {
           const rect = anchor.current && anchor.current.getBoundingClientRect()
           if (!rect) return
-          const width = ref.current ? ref.current.offsetWidth : 320
+          const width = ref.current ? ref.current.offsetWidth : 316
           setPosition({
             left: Math.max(8, Math.min(window.innerWidth - width - 8, rect.right - width)),
             top: rect.bottom + 6,
@@ -234,7 +254,10 @@ window.__ModuleLoader__.load({
         : tokens > modelWindow
           ? t('budget.above', { window: labelOf(modelWindow) })
           : t('budget.modelDefault', { window: labelOf(modelWindow) })
-      const commit = next => onPick(STEPS[next] * 1000)
+
+      // The thumb position is the index over nine steps; the rail is inset by the
+      // thumb radius on both sides so the thumb center tracks the fill end.
+      const percent = (index / (STEPS.length - 1)) * 100
 
       return h('div', { ref, role: 'dialog', 'aria-label': t('budget.title'), style: { ...styles.popover, ...position } },
         h('p', { style: styles.title }, t('budget.title')),
@@ -242,20 +265,21 @@ window.__ModuleLoader__.load({
         h('div', { style: styles.value }, h('span', null, labelOf(tokens))),
         h('div', { style: styles.track },
           h('div', { style: styles.rail }),
-          h('div', { style: { ...styles.fill, width: `${(index / (STEPS.length - 1)) * 100}%` } }),
+          h('div', { style: { ...styles.fill, width: `calc((100% - 18px) * ${percent / 100})` } }),
           h('input', {
             type: 'range', min: 0, max: STEPS.length - 1, step: 1, value: index,
             'data-dsh-loop-range': '', 'aria-valuetext': labelOf(tokens), style: styles.range,
-            onChange: event => setIndex(Number(event.target.value)),
-            onMouseUp: () => commit(index),
-            onTouchEnd: () => commit(index),
-            onKeyUp: event => {
-              if (['ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].includes(event.key)) commit(index)
+            // Every step change commits at once, the way the host's own controls do;
+            // a drag therefore saves as it passes each stop instead of on release.
+            onChange: event => {
+              const next = Number(event.target.value)
+              setIndex(next)
+              onPick(STEPS[next] * 1000)
             },
           })),
         h('div', { style: styles.ticks },
           h('span', null, '100K'), h('span', null, '300K'), h('span', null, '500K'), h('span', null, '700K'), h('span', null, '1M')),
-        h('p', { style: { ...styles.sub, margin: '0 0 10px' } }, t('budget.hint')),
+        h('p', { style: { ...styles.sub, margin: '0 0 8px' } }, t('budget.hint')),
         h('div', { style: styles.footer },
           h('button', { type: 'button', style: styles.link, onClick: onClear }, t('budget.clear')),
           h('button', { type: 'button', style: styles.link, onClick: onClose }, 'OK')))
@@ -291,14 +315,14 @@ window.__ModuleLoader__.load({
         } finally {
           setBusy(false)
         }
-      }, [busy, refresh, reportFailure, run, t])
+      }, [busy, reportFailure, run, t])
 
       if (settings === null) return null
       const budget = settings.budgetTokens
       const reset = settings.reset === true
 
       return React.createElement(React.Fragment, null,
-        h('span', { ref: anchor, style: { display: 'inline-flex' } },
+        h('div', { ref: anchor, style: styles.wrap },
           h(Chip, {
             set: budget !== null,
             disabled: busy || reset,
@@ -307,18 +331,18 @@ window.__ModuleLoader__.load({
             clearLabel: t('budget.clearTitle'),
             onOpen: () => setOpen(true),
             onClear: () => { void apply({ budgetTokens: null }) },
+          }),
+          h(ResetCheckbox, {
+            checked: reset,
+            disabled: busy,
+            label: t('reset.label'),
+            title: t('reset.title'),
+            onChange: next => { void apply({ reset: next }) },
           })),
-        h(ResetCheckbox, {
-          checked: reset,
-          disabled: busy,
-          label: t('reset.label'),
-          title: t('reset.title'),
-          onChange: next => { void apply({ reset: next }) },
-        }),
         open
           ? h(BudgetPopover, {
               anchor, settings, t,
-              onPick: tokens => { setOpen(false); void apply({ budgetTokens: tokens }) },
+              onPick: tokens => { void apply({ budgetTokens: tokens }) },
               onClear: () => { setOpen(false); void apply({ budgetTokens: null }) },
               onClose: () => setOpen(false),
             })
