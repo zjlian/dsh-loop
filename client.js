@@ -64,6 +64,10 @@ window.__ModuleLoader__.load({
     /** Row geometry shared by both controls so they sit on one baseline. */
     const CONTROL_HEIGHT = 28
 
+    // Borders are spelled as long-hand properties so the dashed (unset) and solid
+    // (set) looks switch cleanly: React diffs inline styles per property name, and
+    // a `border` shorthand would not re-expand over a previously set long-hand on
+    // the way back, leaving the chip with no border at all after a clear.
     const styles = {
       wrap: {
         display: 'inline-flex', alignItems: 'center', gap: 10, height: CONTROL_HEIGHT,
@@ -71,7 +75,9 @@ window.__ModuleLoader__.load({
       chip: {
         display: 'inline-flex', alignItems: 'center', gap: 4, height: 26, padding: '0 9px',
         borderRadius: 7, fontSize: 12.5, lineHeight: '26px', fontFamily: 'inherit', cursor: 'pointer',
-        whiteSpace: 'nowrap', border: '1px dashed ' + TOKEN('--dsw-alias-border-l3', 'rgba(128,128,128,.45)'),
+        whiteSpace: 'nowrap',
+        borderWidth: 1, borderStyle: 'dashed',
+        borderColor: TOKEN('--dsw-alias-border-l3', 'rgba(128,128,128,.45)'),
         background: 'transparent', color: TOKEN('--dsw-alias-label-caption', '#8a8f98'),
         boxSizing: 'border-box',
       },
@@ -83,7 +89,7 @@ window.__ModuleLoader__.load({
       },
       chipDisabled: { opacity: 0.5, cursor: 'default' },
       clear: {
-        display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 16, height: 16,
+        display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 18, height: 18,
         padding: 0, border: 0, borderRadius: 4, background: 'transparent', color: 'inherit',
         fontSize: 14, lineHeight: 1, cursor: 'pointer', fontFamily: 'inherit',
       },
@@ -95,7 +101,8 @@ window.__ModuleLoader__.load({
       box: {
         appearance: 'none', WebkitAppearance: 'none', width: 14, height: 14, margin: 0, flex: 'none',
         display: 'grid', placeContent: 'center', boxSizing: 'border-box',
-        border: '1px solid ' + TOKEN('--dsw-alias-border-l4', 'rgba(128,128,128,.5)'), borderRadius: 4,
+        borderWidth: 1, borderStyle: 'solid',
+        borderColor: TOKEN('--dsw-alias-border-l4', 'rgba(128,128,128,.5)'), borderRadius: 4,
         background: TOKEN('--dsw-alias-bg-layer-1', 'transparent'), cursor: 'inherit',
       },
       boxChecked: {
@@ -163,17 +170,26 @@ window.__ModuleLoader__.load({
 
     function Chip({ set, label, title, disabled, onOpen, onClear, clearLabel }) {
       const open = () => { if (!disabled) onOpen() }
+      const showsClear = set && !disabled
       return h('span', {
         role: 'button',
         tabIndex: disabled ? -1 : 0,
         title,
         'aria-disabled': disabled || undefined,
-        style: { ...styles.chip, ...(set ? styles.chipSet : {}), ...(disabled ? styles.chipDisabled : {}) },
+        // With a clear button the right padding tightens so the glyph sits about as
+        // far from the right edge as the label sits from the left; without one the
+        // padding is even on both sides.
+        style: {
+          ...styles.chip,
+          padding: showsClear ? '0 3px 0 9px' : '0 9px',
+          ...(set ? styles.chipSet : {}),
+          ...(disabled ? styles.chipDisabled : {}),
+        },
         onClick: event => { event.stopPropagation(); open() },
         onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open() } },
       },
         label,
-        set && !disabled
+        showsClear
           ? h('button', {
               type: 'button', style: styles.clear, 'aria-label': clearLabel, title: clearLabel,
               onClick: event => { event.stopPropagation(); onClear() },
