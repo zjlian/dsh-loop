@@ -82,6 +82,11 @@ function ownedLoop(task, agent) {
     && task.target.sessionId === agent.session.id;
 }
 
+/** Newest first by the timestamp the schedule service advances on every write. */
+function compareUpdatedDesc(left, right) {
+  return String(right.updatedAt ?? right.createdAt ?? '').localeCompare(String(left.updatedAt ?? left.createdAt ?? ''));
+}
+
 /** The Session's live working directory; `header.cwd` is only creation metadata. */
 function sessionCwd(ctx, agent) {
   try {
@@ -188,7 +193,6 @@ function createLifecycle(ctx) {
       }
       disposeScheduleChanged();
     },
-    sweep,
   };
 }
 
@@ -552,7 +556,7 @@ async function wakeLoop(ctx, rawArgs, exec) {
   const dynamicTasks = allLoopTasks.filter(isSelfPacedLoopTask);
   const pendingDynamic = dynamicTasks
     .filter(task => task.status !== 'ended')
-    .sort((left, right) => String(right.updatedAt ?? right.createdAt ?? '').localeCompare(String(left.updatedAt ?? left.createdAt ?? '')));
+    .sort(compareUpdatedDesc);
 
   if (stop) {
     let cancelledWakeups = 0;
@@ -582,7 +586,7 @@ async function wakeLoop(ctx, rawArgs, exec) {
   if (dynamicTasks.length > 0) {
     const latest = dynamicTasks
       .slice()
-      .sort((left, right) => String(right.updatedAt ?? right.createdAt ?? '').localeCompare(String(left.updatedAt ?? left.createdAt ?? '')))[0];
+      .sort(compareUpdatedDesc)[0];
     const result = await ctx.schedule.edit({
       id: latest.id,
       action: 'update',

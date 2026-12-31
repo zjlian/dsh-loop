@@ -2,7 +2,7 @@
 
 为 DeepSeek Harness（DSH）提供两个可独立开关的组件：
 
-- **`dsh-loop`**：与 Claude Code 对齐的 `/loop`。支持固定 cron 间隔、由模型自主选下一次延迟的动态循环、默认自主巡检、`.claude/loop.md`，以及 `ScheduleWakeup` 工具和 30 天过期。当前对齐基准：Claude Code `2.1.358` 的 `/loop` 语义、`ScheduleWakeup` 契约和内置提示词。
+- **`dsh-loop`**：与 Claude Code 对齐的 `/loop`。支持固定 cron 间隔、由模型自主选下一次延迟的动态循环、默认自主巡检、`.claude/loop.md`，以及 `ScheduleWakeup` 工具和 30 天过期。当前对齐基准：Claude Code `2.1.358` 的 `/loop` 语义、`ScheduleWakeup` 契约和内置提示词（DSH 不存在的效果按实际改写）。
 - **`dsh-loop/context`**：会话级上下文长度与每轮重置。对任何会话生效，不限于 loop；在 DSH 插件页可以和 `/loop` 分开开关。
 
 ## 功能
@@ -10,7 +10,7 @@
 - **固定间隔**：`/loop 5m <prompt>`、`/loop <prompt> every 2 hours`。创建本地时区 cron 任务后立刻执行第一次，后续按 cron 触发
 - **动态自调节奏**：`/loop <prompt>` 或不带参数。先立刻执行一次；模型认为还要继续时调用 `ScheduleWakeup`，自己选 `60–3600` 秒的延迟并说明原因
 - **默认任务**：不带 prompt 时，先读项目 `.claude/loop.md`，再读 `~/.claude/loop.md`（25,000 字节），否则跑内置自主巡检（Claude 的 "Autonomous loop check"）
-- **动态提示词**：固定间隔、动态模式、自主默认、`loop.md`、`ScheduleWakeup` 工具描述都按 Claude Code 对应提示词移植
+- **动态提示词**：固定间隔、动态模式、自主默认、`loop.md`、`ScheduleWakeup` 工具描述都按 Claude Code 语义移植；对 DSH 不存在的 telemetry、终端 noop 折叠和“看不到 reasoning”等效果，模型可见文案已如实改写
 - **工具协议**：`ScheduleWakeup({ delaySeconds, reason, prompt, noop, stop })`，没有自定义 `state`，没有 `schedule_id`
 - **30 天过期**：固定循环和动态续约任务从创建起 30 天后自动删除；动态续约复用同一条任务，不会重置 30 天
 - **DSH 管理扩展**：`/loop` 本身严格按 Claude 解析，不占用 `list`、`stop` 等词；管理放在独立的 `/loops` 命令
@@ -101,7 +101,7 @@ Claude Code 没有 `/loop list/stop` 子命令，所以本插件把它们放在�
 
 两者相互独立：只选长度、只勾重置、都选、都不选都可以。都选时**回合内**到达预算仍走 DSH 原生摘要压缩（保证本轮任务靠谱完成），**回合之间**则直接清零。
 
-在会话内可以直接查看当前限制：底部统计行在设置了预算或重置时显示 `上限 100K`（或 `上限 模型默认`）胶囊；点击该胶囊会打开插件自己的“会话限制”浮层，列出上下文上限、压缩触发阈值和每轮重置状态。没有保存过限制的默认会话不显示这个胶囊。
+在会话内可以直接查看当前限制：底部统计行在设置了预算或重置时显示 `上限 100K`（或 `上限 模型默认`）胶囊；点击右侧“上下文已用”胶囊打开的面板里会显示“会话限制”板块，列出上下文上限、压缩触发阈值和每轮重置状态。没有保存过限制的默认会话不显示底部胶囊，但面板里仍会显示模型默认值。
 
 设置按会话保存在插件的 storage domain（`dsh_loop`），Host 重启后保留；不写入普通会话消息，只在使用重置时写入一个**内容为空的 developer 替换节点**（`surfaceOp: replace`）。DSH 对空 developer 消息不产生模型输入，因此模型不会知道发生过重置，也就不会被诱导去磁盘上搜索旧会话历史。对话界面仍保留上一轮（人类可见的 append-origin 历史不受替换影响）。
 
@@ -123,6 +123,8 @@ Claude Code 没有 `/loop list/stop` 子命令，所以本插件把它们放在�
 ## 30 天过期
 
 插件加载时、以及任何 `schedule/changed` 之后（包括本插件之外的 Schedule 面板或其他会话写入）都会重算最近过期时间；到期任务用 `schedule.edit(action: "delete")` 删除。DSH `schedule` 本身没有过期字段，这个生命周期由插件维护；Host 进程需在运行才能执行清理。
+
+循环任务通过标题前缀 `Loop · `（旧版任务通过提示词前缀 `[DSH LOOP · SELF-PACED]`）识别。这个前缀是本插件的保留命名空间：手动创建的调度任务若刻意使用同一前缀，也会被当作循环管理、续期或过期。
 
 ## 安装
 
@@ -147,12 +149,12 @@ plugin_manager install_bundle target="<absolute path to dsh-loop>"
 - **PushNotification**：停止时只写普通可见结果，不推送通知。
 - **Cloud scheduled task (`/schedule`) / AskUserQuestion 云任务引导**：DSH 没有 Anthropic 云 routine；长间隔或“每天”措辞不会弹云任务选择，只会按本地 DSH 调度处理。
 - **Skill 工具名**：DSH 的对应工具是小写 `skill`，但提示词保留 Claude 的 “Skill tool” 概念描述。
-- **`ScheduleWakeup` 工具描述里的缓存说明**：保留 Claude Code 默认 5 分钟 TTL 的延迟建议；DSH 底层模型缓存策略不必与 Anthropic 相同，延迟档位仍按 Claude 语义执行。
-- **`noop` 的终端折叠**：`noop` 必填且已进入协议，DSH 当前聊天视图没有 Claude Code 的连续 noop tick 折叠渲染；静默巡检的消息仍可能各自可见。
-- **`reason` 的遥测与展示**：`reason` 按 Claude 契约做必填校验，但 DSH 当前没有对应的遥测或用户可见展示面，因此只参与输入校验，不会单独显示给用户。
+- **`ScheduleWakeup` 工具描述里的缓存说明**：保留 Claude Code 默认 5 分钟 TTL 的延迟建议，并注明 DSH 路由的缓存策略可能不同；延迟档位仍按 Claude 语义执行。
+- **`noop` 的终端折叠**：`noop` 必填且已进入协议，DSH 当前聊天视图没有 Claude Code 的连续 noop tick 折叠渲染；提示词不再声称会折叠，静默巡检的消息仍可能各自可见。
+- **`reason` 的遥测与展示**：`reason` 按 Claude 契约做必填校验；DSH 没有对应的遥测或独立展示面，它保留在工具调用记录中（展开工具调用可见），不会单独渲染给用户。工具描述已按此如实说明。
 - **固定 cron 的 jitter/精确触发**：由 DSH `schedule` 服务负责，和 Claude Code 的内部调度器不会逐毫秒一致。
 
-除上述 DSH 能力缺口外，CLI 输入、模式选择、立即执行、续约工具、默认提示词和过期语义均按 Claude Code 对齐。
+除上述 DSH 能力缺口和工具/提示词中已标注的如实改写外，CLI 输入、模式选择、立即执行、续约工具、默认提示词和过期语义均按 Claude Code 对齐。
 
 ## 开发与测试
 

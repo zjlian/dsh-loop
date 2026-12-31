@@ -225,6 +225,9 @@ test('registers Claude-compatible /loop, DSH /loops, and ScheduleWakeup', () => 
     assert.equal(harness.loopsCommandDef.name, 'loops');
     assert.equal(harness.toolDef.name, 'ScheduleWakeup');
     assert.equal(harness.toolDef.host, 'independent');
+    assert.doesNotMatch(harness.toolDef.description, /telemetry|collapsed in the user's terminal|tracked as a streak/);
+    assert.match(harness.toolDef.description, /tool-call transcript/);
+    assert.doesNotMatch(harness.toolDef.parameters.properties.noop.description, /collapsed|streak/);
     assert.equal(harness.toolDef.output.schema.type, 'object');
     assert.deepEqual(Object.keys(harness.toolDef.output.schema.properties), [
       'stopped', 'cancelledWakeups', 'scheduledFor', 'clampedDelaySeconds', 'wasClamped',
@@ -451,6 +454,7 @@ test('prompt-only invocation runs now through followup and creates no task yet',
     assert.match(prompt, /ScheduleWakeup/);
     assert.match(prompt, /\/loop check the deploy/);
     assert.match(prompt, /noop/);
+    assert.doesNotMatch(prompt, /collapse in the terminal|cannot see your thinking/);
     assert.doesNotMatch(prompt, /loop_wakeup|Continuation policy|state="working"/);
   } finally {
     harness.dispose();

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Context controls",
-    "description": "Per-session context budget and reset controls. The budget triggers DSH's native summarizing compaction once the projected next-request occupancy reaches 90% of the budget; Reset drops the previous turn before each new turn. They are independent. The composer dock pill shows the active limit and opens the details."
+    "description": "Per-session context budget and reset controls. The budget triggers DSH's native summarizing compaction once the projected next-request occupancy reaches 90% of the budget; Reset drops the previous turn before each new turn. They are independent. The composer dock pill shows the active limit, and the context-usage panel includes a Session limits section."
   }
 }

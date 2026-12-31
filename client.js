@@ -3,6 +3,7 @@ window.__ModuleLoader__.load({
   id: "dsh-loop",
   factory(require) {
     const React = require("react");
+    const ReactDOM = require("react-dom");
     const h = React.createElement;
     /* ---- src/client/context-controls.js ---- */
     /* dsh-loop browser half: the New Session row's context-budget controls.
@@ -19,9 +20,10 @@ window.__ModuleLoader__.load({
      * Session log for a UI click. The registration's inject face hands each
      * occurrence a runner bound to its Session.
      *
-     * Everything visual stays inside the plugin's own slot entries: the composer
-     * dock pill opens a plugin-owned popover for the session limits instead of
-     * scanning or portalling into the host's ContextMeter dialog.
+     * Slider popovers render through the host's document portal. The composer dock
+     * pill shows the limit at a glance, and a "session limits" section is portalled
+     * into the host's context-usage panel: that panel exposes no extension slot,
+     * and the user asked for the limit status to appear inside it.
      */
 
     const NS = 'dsh-loop'
@@ -189,6 +191,12 @@ window.__ModuleLoader__.load({
       error: {
         maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
         fontSize: 12, color: TOKEN('--dsw-alias-state-error-primary', '#c62828'),
+      },
+      panelSection: {
+        marginTop: 10, paddingTop: 8,
+        borderTopWidth: 1, borderTopStyle: 'solid',
+        borderTopColor: TOKEN('--dsw-alias-border-l1', 'rgba(128,128,128,.18)'),
+        color: TOKEN('--dsw-alias-label-secondary', 'inherit'),
       },
       panelTitle: {
         margin: '0 0 2px', fontSize: 11, fontWeight: 400, lineHeight: '18px',
@@ -533,39 +541,18 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** The session-limits popover, opened from the composer dock pill. */
-    function LimitsPopover({ anchor, settings, t, onClose, useDocumentPortal }) {
-      const { ref, style: position } = useAnchoredPopover(anchor, 'above', onClose, 250)
-      const summary = limitSummary(settings, t)
-      const Portal = useDocumentPortal()
-      return h(Portal, null,
-        h('div', {
-          ref, role: 'dialog', 'aria-label': t('status.title'),
-          style: { ...styles.popover, width: 250, padding: '12px 14px', ...position },
-        },
-        h('div', { style: styles.panelTitle }, t('status.title')),
-        h('dl', { style: styles.panelRows },
-          h('div', { style: styles.panelRow },
-            h('dt', { style: styles.panelLabel }, t('status.limit')),
-            h('dd', { style: styles.panelValue }, summary.limitText)),
-          h('div', { style: styles.panelRow },
-            h('dt', { style: styles.panelLabel }, t('status.trigger')),
-            h('dd', { style: styles.panelValue }, summary.triggerText)),
-          h('div', { style: styles.panelRow },
-            h('dt', { style: styles.panelLabel }, t('reset.label')),
-            h('dd', { style: styles.panelValue }, summary.resetText)))))
-    }
-
     /**
-     * A reading in the composer's statistics dock. The pill shows the configured
-     * limit at a glance and opens a plugin-owned popover with the full breakdown;
-     * the host's ContextMeter dialog has no extension slot, so this plugin keeps
-     * its details on its own slot surface instead of reaching into that dialog.
+     * A reading in the composer's statistics dock plus a section in the host's
+     * context-usage panel. The host's ContextMeter exposes no slot for that panel,
+     * and the user asked for the session limits to appear inside it, so the
+     * section is portalled into the dialog identified by its stable
+     * position-anchor marker (`--dsh-context-…`). The pill alone still makes the
+     * configured limit visible when the panel is closed. Streaming updates mutate
+     * the subtree constantly, so scans are coalesced to one per animation frame.
      */
-    function SessionContextBadge({ sessionId, t, run, useDocumentPortal }) {
+    function SessionContextBadge({ sessionId, t, run }) {
       const [settings, setSettings] = React.useState(undefined)
-      const [open, setOpen] = React.useState(false)
-      const anchor = React.useRef(null)
+      const [panelEl, setPanelEl] = React.useState(null)
 
       // Read on mount, on focus, and slowly while visible so a `/context` command
       // run inside the conversation updates the reading without a remount.
@@ -573,7 +560,6 @@ window.__ModuleLoader__.load({
         let active = true
         let reading = false
         setSettings(undefined)
-        setOpen(false)
         const read = async () => {
           if (!active || reading) return
           reading = true
@@ -601,47 +587,74 @@ window.__ModuleLoader__.load({
         }
       }, [run, sessionId])
 
-      // If the settings disappear (cleared elsewhere), close a popover that was
-      // opened for them; otherwise it would reappear when limits return later.
+      // The context panel is a portal owned by the conversation package. Its
+      // position-anchor name distinguishes it from the statistics pills' dialogs.
       React.useEffect(() => {
-        if (settings !== undefined && (settings === null || (settings.budgetTokens === null && settings.reset !== true))) {
-          setOpen(false)
+        if (typeof document === 'undefined' || document.body === null) return
+        const find = () => {
+          let found = null
+          for (const dialog of document.querySelectorAll('[role="dialog"]')) {
+            if ((dialog.getAttribute('style') || '').includes('--dsh-context-')) {
+              found = dialog
+              break
+            }
+          }
+          setPanelEl(previous => (previous === found ? previous : found))
         }
-      }, [settings])
+        find()
+        let frame = 0
+        const schedule = () => {
+          if (frame !== 0) return
+          frame = window.requestAnimationFrame(() => {
+            frame = 0
+            find()
+          })
+        }
+        const observer = new MutationObserver(schedule)
+        observer.observe(document.body, { childList: true, subtree: true })
+        return () => {
+          observer.disconnect()
+          if (frame !== 0) window.cancelAnimationFrame(frame)
+        }
+      }, [])
 
       if (settings === undefined || settings === null) return null
       const summary = limitSummary(settings, t)
-      // Keep default sessions uncluttered: a session with neither a budget nor a
-      // reset has no badge, and the hero controls show the model defaults.
-      if (summary.budget === null && !summary.reset) return null
-
-      return React.createElement(React.Fragment, null,
-        h('button', {
-          ref: anchor,
-          type: 'button',
-          'data-dsh-loop-context-badge': '',
-          title: summary.tooltip,
-          'aria-haspopup': 'dialog',
-          'aria-expanded': open,
-          style: {
-            ...styles.statusPill, cursor: 'pointer', border: 0,
-            background: 'transparent', appearance: 'none', WebkitAppearance: 'none',
+      // Keep default sessions uncluttered in the dock; the panel section still
+      // reports "model default" when the user opens the host's context panel.
+      const pill = summary.budget === null && !summary.reset
+        ? null
+        : h('span', {
+            'data-dsh-loop-context-badge': '',
+            title: summary.tooltip,
+            style: styles.statusPill,
           },
-          onClick: () => setOpen(value => !value),
-        },
-        summary.budget === null ? null : h('span', { style: styles.statusDot, 'aria-hidden': true }),
-        h('span', null, `${t('status.pillPrefix')} ${summary.limitText}`),
-        summary.reset
-          ? h(React.Fragment, null,
-              h('span', { style: styles.statusSep, 'aria-hidden': true }, '·'),
-              h('span', null, t('reset.label')))
-          : null),
-        open
-          ? h(LimitsPopover, {
-              anchor, settings, t, useDocumentPortal,
-              onClose: () => setOpen(false),
-            })
-          : null)
+          summary.budget === null ? null : h('span', { style: styles.statusDot, 'aria-hidden': true }),
+          h('span', null, `${t('status.pillPrefix')} ${summary.limitText}`),
+          summary.reset
+            ? h(React.Fragment, null,
+                h('span', { style: styles.statusSep, 'aria-hidden': true }, '·'),
+                h('span', null, t('reset.label')))
+            : null)
+
+      const section = panelEl === null
+        ? null
+        : ReactDOM.createPortal(
+            h('div', { 'data-dsh-loop-context-section': '', style: styles.panelSection },
+              h('div', { style: styles.panelTitle }, t('status.title')),
+              h('dl', { style: styles.panelRows },
+                h('div', { style: styles.panelRow },
+                  h('dt', { style: styles.panelLabel }, t('status.limit')),
+                  h('dd', { style: styles.panelValue }, summary.limitText)),
+                h('div', { style: styles.panelRow },
+                  h('dt', { style: styles.panelLabel }, t('status.trigger')),
+                  h('dd', { style: styles.panelValue }, summary.triggerText)),
+                h('div', { style: styles.panelRow },
+                  h('dt', { style: styles.panelLabel }, t('reset.label')),
+                  h('dd', { style: styles.panelValue }, summary.resetText)))),
+            panelEl)
+
+      return React.createElement(React.Fragment, null, pill, section)
     }
 
     /** One session-bound runner shared by the hero controls and the dock reading. */
