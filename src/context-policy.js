@@ -13,7 +13,7 @@
 export const CONTEXT_EVENT_TYPE = 'dsh-loop/context';
 export const CONTEXT_PROJECTION_KEY = 'loopContext';
 
-/** Message source the reset marker records, so the UI can fold it into one line. */
+/** Message source recorded on the empty reset replacement node (and on legacy visible markers). */
 export const RESET_SOURCE_KIND = 'dsh-loop/reset';
 
 /** Token counts of the ten selectable budget steps, in tokens. */

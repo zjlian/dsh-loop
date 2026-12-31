@@ -36,7 +36,15 @@ window.__ModuleLoader__.load({
         'budget.hint': '到达预算的 90% 时提前压缩；低于模型默认值可节省缓存与输入费用。',
         'budget.above': '高于模型默认 {window}',
         'reset.label': '每轮重置',
-        'reset.title': '每个新回合开始前丢弃上一回合；模型只看到系统提示和当前消息。回合内的上下文长度限制仍然生效。',
+        'reset.title': '每个新回合开始前丢弃上一回合；模型只看到系统提示和当前消息，不会收到“被重置”的提示。回合内的上下文长度限制仍然生效。',
+        'status.title': '会话限制',
+        'status.limit': '上下文上限',
+        'status.trigger': '触发压缩',
+        'status.default': '模型默认',
+        'status.on': '开',
+        'status.off': '关',
+        'status.pillPrefix': '上限',
+        'status.tooltip': '会话上下文上限 {limit} · 压缩阈值 {trigger} · 每轮重置：{reset}',
         'failed': '保存失败：{message}',
       },
       en: {
@@ -48,7 +56,15 @@ window.__ModuleLoader__.load({
         'budget.hint': 'Compacts once the conversation reaches 90% of the budget; a budget below the model default saves cache and input cost.',
         'budget.above': 'above the model default {window}',
         'reset.label': 'Reset each turn',
-        'reset.title': 'Drop the previous turn before each new one; the model sees only the system prompt and the current message. The context budget still applies inside a turn.',
+        'reset.title': 'Drop the previous turn before each new one; the model sees only the system prompt and the current message, with no reset notice. The context budget still applies inside a turn.',
+        'status.title': 'Session limits',
+        'status.limit': 'Context limit',
+        'status.trigger': 'Compacts at',
+        'status.default': 'Model default',
+        'status.on': 'On',
+        'status.off': 'Off',
+        'status.pillPrefix': 'Limit',
+        'status.tooltip': 'Session context limit {limit} · compacts at {trigger} · reset each turn: {reset}',
         'failed': 'Could not save: {message}',
       },
     }
@@ -148,6 +164,38 @@ window.__ModuleLoader__.load({
       link: {
         border: 0, padding: '4px 6px', borderRadius: 6, background: 'transparent',
         color: TOKEN('--dsw-alias-state-business-primary', '#4176e6'), fontSize: 12, cursor: 'pointer', fontFamily: 'inherit',
+      },
+      // A sibling reading in the composer dock, deliberately matching the host's
+      // ContextMeter trigger (transparent, tertiary, same 20px row) so the session
+      // limit reads as part of the same statistics row rather than a new toolbar.
+      statusPill: {
+        display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none', padding: '1px 8px',
+        borderRadius: TOKEN('--dsw-radius-sm', '6px'), background: 'transparent',
+        color: TOKEN('--dsw-alias-label-tertiary', '#8a8f98'), fontFamily: 'inherit',
+        fontSize: 'calc(var(--dsh-content-font-size-secondary, 13px) - 1px)',
+        lineHeight: 'calc(20px + var(--dsh-content-font-delta-secondary, 0px))',
+        fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', cursor: 'default',
+      },
+      statusDot: {
+        width: 5, height: 5, borderRadius: '50%', flex: 'none',
+        background: TOKEN('--dsw-alias-state-business-primary', '#4176e6'),
+      },
+      statusSep: { opacity: 0.45, margin: '0 1px' },
+      panelSection: {
+        marginTop: 10, paddingTop: 8,
+        borderTopWidth: 1, borderTopStyle: 'solid',
+        borderTopColor: TOKEN('--dsw-alias-border-l1', 'rgba(128,128,128,.18)'),
+        color: TOKEN('--dsw-alias-label-secondary', 'inherit'),
+      },
+      panelTitle: {
+        margin: '0 0 2px', fontSize: 11, fontWeight: 400, lineHeight: '18px',
+        color: TOKEN('--dsw-alias-label-tertiary', '#8a8f98'),
+      },
+      panelRows: { margin: 0 },
+      panelRow: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '2px 0' },
+      panelLabel: { color: TOKEN('--dsw-alias-label-secondary', 'inherit') },
+      panelValue: {
+        margin: 0, color: TOKEN('--dsw-alias-label-primary', 'inherit'), fontVariantNumeric: 'tabular-nums',
       },
     }
 
@@ -411,39 +459,178 @@ window.__ModuleLoader__.load({
           : null)
     }
 
-    /** Client plugin entry: register the dictionaries and the controls. */
+    /**
+     * A reading in the composer's statistics dock plus a section injected into the
+     * host's context-usage panel. The host's ContextMeter has no extension slot, so
+     * the section is a portal into the panel element it creates on open; the pill
+     * alone still makes the configured limit visible when the panel is closed.
+     */
+    function SessionContextBadge({ sessionId, t, run }) {
+      const [settings, setSettings] = React.useState(undefined)
+      const [panelEl, setPanelEl] = React.useState(null)
+
+      // Read on mount, on focus, and slowly while visible so a `/context` command
+      // run inside the conversation updates the reading without a remount.
+      React.useEffect(() => {
+        let active = true
+        let reading = false
+        setSettings(undefined)
+        const read = async () => {
+          if (!active || reading) return
+          reading = true
+          try {
+            const next = await run('read')
+            if (active) setSettings(next)
+          } catch {
+            if (active) setSettings(null)
+          } finally {
+            reading = false
+          }
+        }
+        void read()
+        const refreshIfVisible = () => {
+          if (typeof document === 'undefined' || document.visibilityState === 'visible') void read()
+        }
+        window.addEventListener('focus', refreshIfVisible)
+        document.addEventListener('visibilitychange', refreshIfVisible)
+        const timer = setInterval(refreshIfVisible, 10000)
+        return () => {
+          active = false
+          window.removeEventListener('focus', refreshIfVisible)
+          document.removeEventListener('visibilitychange', refreshIfVisible)
+          clearInterval(timer)
+        }
+      }, [run, sessionId])
+
+      // The context panel is a portal owned by the conversation package. Its
+      // position-anchor name (`--dsh-context-…`) is the stable marker that tells it
+      // apart from the statistics pills' `--dsh-stat-…` dialogs.
+      React.useEffect(() => {
+        if (typeof document === 'undefined' || document.body === null) return
+        const find = () => {
+          let found = null
+          for (const dialog of document.querySelectorAll('[role="dialog"]')) {
+            if ((dialog.getAttribute('style') || '').includes('--dsh-context-')) {
+              found = dialog
+              break
+            }
+          }
+          setPanelEl(previous => (previous === found ? previous : found))
+        }
+        find()
+        // Streaming chat updates mutate the subtree constantly; coalesce scans to
+        // one per frame instead of walking the dialog list on every token.
+        let frame = 0
+        const schedule = () => {
+          if (frame !== 0) return
+          frame = window.requestAnimationFrame(() => {
+            frame = 0
+            find()
+          })
+        }
+        const observer = new MutationObserver(schedule)
+        observer.observe(document.body, { childList: true, subtree: true })
+        return () => {
+          observer.disconnect()
+          if (frame !== 0) window.cancelAnimationFrame(frame)
+        }
+      }, [])
+
+      if (settings === undefined || settings === null) return null
+      const budget = settings.budgetTokens
+      const reset = settings.reset === true
+      const limitText = budget === null
+        ? (settings.contextWindow === null
+            ? t('status.default')
+            : `${t('status.default')} (${labelOf(settings.contextWindow)})`)
+        : labelOf(budget)
+      const triggerText = settings.triggerTokens === null ? '—' : labelOf(settings.triggerTokens)
+      const resetText = reset ? t('status.on') : t('status.off')
+      const tooltip = t('status.tooltip', { limit: limitText, trigger: triggerText, reset: resetText })
+
+      // Keep default sessions uncluttered; the panel section still reports
+      // "model default" when the user opens the host's context panel.
+      const pill = budget === null && !reset
+        ? null
+        : h('span', {
+            'data-dsh-loop-context-badge': '',
+            title: tooltip,
+            style: styles.statusPill,
+          },
+          budget === null ? null : h('span', { style: styles.statusDot, 'aria-hidden': true }),
+          h('span', null, `${t('status.pillPrefix')} ${limitText}`),
+          reset
+            ? h(React.Fragment, null,
+                h('span', { style: styles.statusSep, 'aria-hidden': true }, '·'),
+                h('span', null, t('reset.label')))
+            : null)
+
+      const section = panelEl === null
+        ? null
+        : ReactDOM.createPortal(
+            h('div', { 'data-dsh-loop-context-section': '', style: styles.panelSection },
+              h('div', { style: styles.panelTitle }, t('status.title')),
+              h('dl', { style: styles.panelRows },
+                h('div', { style: styles.panelRow },
+                  h('dt', { style: styles.panelLabel }, t('status.limit')),
+                  h('dd', { style: styles.panelValue }, limitText)),
+                h('div', { style: styles.panelRow },
+                  h('dt', { style: styles.panelLabel }, t('status.trigger')),
+                  h('dd', { style: styles.panelValue }, triggerText)),
+                h('div', { style: styles.panelRow },
+                  h('dt', { style: styles.panelLabel }, t('reset.label')),
+                  h('dd', { style: styles.panelValue }, resetText)))),
+            panelEl)
+
+      return React.createElement(React.Fragment, null, pill, section)
+    }
+
+    /** One session-bound runner shared by the hero controls and the dock reading. */
+    function createRunner(sessionId, ctx) {
+      return async (op, change) => {
+        if (op === 'read') {
+          const response = await fetch(`${ROUTE}?sessionId=${encodeURIComponent(sessionId)}`, {
+            method: 'GET', credentials: 'same-origin', cache: 'no-store',
+          })
+          const body = await response.json().catch(() => ({}))
+          if (!response.ok) throw new Error((body.error && body.error.message) || `HTTP ${response.status}`)
+          return body
+        }
+        const response = await fetch(ROUTE, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId, ...change }),
+        })
+        const body = await response.json().catch(() => ({}))
+        if (!response.ok) throw new Error((body.error && body.error.message) || `HTTP ${response.status}`)
+        return body.view
+      }
+    }
+
+    /** Client plugin entry: register the dictionaries, the hero controls and the dock reading. */
     const inject = ['slots', 'locale']
 
     function apply(ctx) {
       ctx.effect(() => ctx.locale.register(NS, COPY), 'dsh-loop: dictionaries')
+      const injectRunner = sessionId => ({
+        run: createRunner(sessionId, ctx),
+        reportFailure: (message) => { ctx.logger.warn(`dsh-loop: ${message}`) },
+      })
       ctx.slots.inject('conversation.hero.options', () => ctx.slots.register({
         name: 'conversation.hero.options',
         id: 'dsh-loop-context',
         order: 100,
         locale: NS,
-        inject: (sessionId) => ({
-          run: async (op, change) => {
-            if (op === 'read') {
-              const response = await fetch(`${ROUTE}?sessionId=${encodeURIComponent(sessionId)}`, {
-                method: 'GET', credentials: 'same-origin', cache: 'no-store',
-              })
-              const body = await response.json().catch(() => ({}))
-              if (!response.ok) throw new Error((body.error && body.error.message) || `HTTP ${response.status}`)
-              return body
-            }
-            const response = await fetch(ROUTE, {
-              method: 'POST',
-              credentials: 'same-origin',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ sessionId, ...change }),
-            })
-            const body = await response.json().catch(() => ({}))
-            if (!response.ok) throw new Error((body.error && body.error.message) || `HTTP ${response.status}`)
-            return body.view
-          },
-          reportFailure: (message) => { ctx.logger.warn(`dsh-loop: ${message}`) },
-        }),
+        inject: injectRunner,
       }, ContextControls))
+      ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+        name: 'conversation.composer.dock',
+        id: 'dsh-loop-context-budget',
+        order: 2,
+        locale: NS,
+        inject: injectRunner,
+      }, SessionContextBadge))
     }
 
     function __dshLoopEntry() {

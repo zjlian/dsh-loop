@@ -48,8 +48,6 @@ export const ROUTES = Object.freeze({
 const CONTEXT_COMMAND_DESCRIPTION = 'Set this session\'s context budget or per-turn reset policy (DSH extension)';
 const CONTEXT_COMMAND_HINT = 'budget <100K..1M|off> | reset <on|off> | --json';
 
-const RESET_MARKER_TEXT = '[dsh-loop] The previous turn was reset under this session\'s context policy and is no longer part of the model view.';
-
 const MAX_BODY_BYTES = 64 * 1024;
 
 function success(text) {
@@ -173,19 +171,32 @@ export function parseRouteChange(body) {
   return change;
 }
 
-/** Append the marker that replaces the previous turn on the surface.
- * A surface replacement must name every node it shadows in `sourceEventSeqs`,
- * the same rule DSH's own compaction checkpoint follows. */
-export function appendResetMarker(session) {
+/**
+ * Replace the previous turn on the model-visible surface with an empty
+ * developer node. `deriveEventMessage` returns null for empty developer
+ * content, so the model receives no hint that a reset happened: it simply sees
+ * the system prompt and the new turn. A visible checkpoint would make the model
+ * aware of the reset and tempt it to search the session log for the missing
+ * history, which is exactly what the reset is meant to avoid.
+ *
+ * The human transcript is append-origin history, so it still shows the previous
+ * turn; only the model-visible surface shadows it. A surface replacement must
+ * name every node it shadows in `sourceEventSeqs`, the same rule DSH's own
+ * compaction checkpoint follows.
+ *
+ * @param session - session whose model surface is replaced.
+ * @param position - current turn and step, required by the developer event.
+ */
+export function appendResetMarker(session, { turn, step }) {
   const span = selectResetSpan(session);
   if (span === null) return null;
   const message = {
     id: randomUUID(),
-    role: 'user',
-    content: [{ type: 'text', text: RESET_MARKER_TEXT }],
+    role: 'developer',
+    content: [],
     source: { kind: RESET_SOURCE_KIND },
   };
-  const event = session.append('user/message', message, {
+  const event = session.append('developer/message', { turn, step, message }, {
     surfaceOp: { op: 'replace', startSeq: span.startSeq, endSeq: span.endSeq },
     sourceEventSeqs: span.shadowedSeqs,
   });
@@ -427,7 +438,7 @@ export function apply(ctx) {
         if (settings.reset === true && step === 1) {
           const done = resetDone.get(agent);
           if (done === undefined || done.turn !== turn || done.generation !== agent.session.surface.replaceGeneration) {
-            const marker = appendResetMarker(agent.session);
+            const marker = appendResetMarker(agent.session, { turn, step });
             if (marker !== null) resetDone.set(agent, { turn, generation: agent.session.surface.replaceGeneration });
           }
         }

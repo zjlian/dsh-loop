@@ -62,11 +62,21 @@ function makeSession(surface, { replaceGeneration = 0, assistantDerivable = () =
     },
     append(type, data, options) {
       const seq = seqs.length + appended.length + 1;
+      const event = {
+        type,
+        seq,
+        data,
+        ...(options?.surfaceOp === undefined ? {} : { surfaceOp: options.surfaceOp }),
+        ...(options?.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: options.sourceEventSeqs }),
+      };
+      const shadowed = [];
       if (options?.surfaceOp?.op === 'replace') {
         // Mirrors the real Session: every shadowed surface node must be named.
-        const start = seqs.indexOf(options.surfaceOp.startSeq);
-        const end = seqs.indexOf(options.surfaceOp.endSeq);
-        const shadowed = seqs.slice(start, end + 1);
+        const current = session.surface.nodes;
+        const start = current.indexOf(options.surfaceOp.startSeq);
+        const end = current.indexOf(options.surfaceOp.endSeq);
+        if (start < 0 || end < start) throw new Error('surface replace must name two current surface nodes in order');
+        shadowed.push(...current.slice(start, end + 1));
         const named = options.sourceEventSeqs ?? [];
         const missing = shadowed.filter(node => !named.includes(node));
         if (missing.length > 0) {
@@ -74,13 +84,14 @@ function makeSession(surface, { replaceGeneration = 0, assistantDerivable = () =
         }
       }
       appended.push({ type, data, options, seq });
-      if (type === 'user/message' && options?.surfaceOp?.op === 'replace') {
-        const start = seqs.indexOf(options.surfaceOp.startSeq);
-        const end = seqs.indexOf(options.surfaceOp.endSeq);
-        const kept = seqs.slice(0, start);
+      bySeq.set(seq, event);
+      if (options?.surfaceOp?.op === 'replace') {
+        const current = session.surface.nodes;
+        const start = current.indexOf(options.surfaceOp.startSeq);
+        const kept = current.slice(0, start);
         session.surface = { nodes: [...kept, seq], replaceGeneration: replaceGeneration + 1 };
       }
-      return { type, data, seq };
+      return event;
     },
   };
   return { session, appended };
@@ -212,22 +223,27 @@ test('selectAnsweredSpan refuses to cut between a tool call and its result', () 
   assert.equal(selectAnsweredSpan(makeSession(surface).session), null);
 });
 
-test('appendResetMarker replaces the previous turn with one tagged user message', () => {
+test('appendResetMarker replaces the previous turn with an empty developer node invisible to the model', () => {
   const surface = [
     textMessage('system', 'prompt'),
     textMessage('user', 'first'),
     textMessage('assistant', 'reply'),
   ];
   const { session, appended } = makeSession(surface);
-  const marker = appendResetMarker(session);
+  const marker = appendResetMarker(session, { turn: 2, step: 1 });
   assert.equal(marker.startSeq, 2);
   assert.equal(marker.endSeq, 3);
   assert.deepEqual(marker.shadowedSeqs, [2, 3]);
   assert.equal(appended.length, 1);
-  assert.equal(appended[0].type, 'user/message');
-  assert.equal(appended[0].data.role, 'user');
-  assert.equal(appended[0].data.source.kind, RESET_SOURCE_KIND);
-  assert.match(appended[0].data.id, /^[0-9a-f-]{36}$/);
+  assert.equal(appended[0].type, 'developer/message');
+  assert.equal(appended[0].data.turn, 2);
+  assert.equal(appended[0].data.step, 1);
+  // DSH derives no model message from an empty developer node; the model sees
+  // the new turn in place of the old one, with no reset notice.
+  assert.equal(appended[0].data.message.role, 'developer');
+  assert.deepEqual(appended[0].data.message.content, []);
+  assert.equal(appended[0].data.message.source.kind, RESET_SOURCE_KIND);
+  assert.match(appended[0].data.message.id, /^[0-9a-f-]{36}$/);
   // A surface replacement must name every shadowed node, as DSH's Session validates.
   assert.deepEqual(appended[0].options, {
     surfaceOp: { op: 'replace', startSeq: 2, endSeq: 3 },
@@ -235,22 +251,37 @@ test('appendResetMarker replaces the previous turn with one tagged user message'
   });
   assert.deepEqual(session.surface.nodes, [1, 4]);
   assert.equal(session.surface.replaceGeneration, 1);
+  assert.equal(selectResetSpan(session), null);
 });
 
 test('appendResetMarker writes nothing when there is nothing to reset', () => {
   const { session, appended } = makeSession([textMessage('system', 'prompt')]);
-  assert.equal(appendResetMarker(session), null);
+  assert.equal(appendResetMarker(session, { turn: 1, step: 1 }), null);
   assert.equal(appended.length, 0);
 });
 
 test('a second reset does not replace the reset marker with another copy', () => {
-  // After one reset the surface is the system head plus the marker alone.
+  const { session, appended } = makeSession([
+    textMessage('system', 'prompt'),
+    textMessage('user', 'first'),
+    textMessage('assistant', 'reply'),
+  ]);
+  appendResetMarker(session, { turn: 2, step: 1 });
+  assert.equal(selectResetSpan(session), null);
+  assert.equal(appendResetMarker(session, { turn: 3, step: 1 }), null);
+  assert.equal(appended.length, 1);
+});
+
+test('a legacy visible reset marker is replaced by the invisible replacement', () => {
   const afterReset = [
     textMessage('system', 'prompt'),
     textMessage('user', '[dsh-loop] reset', { source: { kind: RESET_SOURCE_KIND } }),
   ];
   const { session, appended } = makeSession(afterReset);
+  assert.notEqual(selectResetSpan(session), null);
+  const marker = appendResetMarker(session, { turn: 2, step: 1 });
+  assert.equal(marker.startSeq, 2);
+  assert.equal(appended[0].type, 'developer/message');
+  assert.deepEqual(appended[0].data.message.content, []);
   assert.equal(selectResetSpan(session), null);
-  assert.equal(appendResetMarker(session), null);
-  assert.equal(appended.length, 0);
 });

@@ -3,10 +3,11 @@
  *
  * Both policies act on the Session surface: the list of log seqs the next
  * model request is built from. A reset hides the previous turn by replacing
- * that span with one short marker; a budget-driven compaction hands the
- * answered-history span to DSH's own summarizing compaction. Every cut must
- * keep assistant tool calls paired with their results, so the balance rule
- * here mirrors the one DSH's compaction applies.
+ * that span with an empty developer node (invisible to the model); a
+ * budget-driven compaction hands the answered-history span to DSH's own
+ * summarizing compaction. Every cut must keep assistant tool calls paired with
+ * their results, so the balance rule here mirrors the one DSH's compaction
+ * applies.
  *
  * @module dsh-loop/context-surface
  */
@@ -41,9 +42,19 @@ function isCompactCheckpoint(event) {
     && event.data.source.kind.startsWith('compaction');
 }
 
-/** Whether the event is this component's own reset marker. */
+/** Whether the event is this component's own reset replacement, old or new. */
 export function isResetMarker(event) {
-  return event.type === 'user/message' && event.data.source?.kind === RESET_SOURCE_KIND;
+  if (event.type === 'user/message') return event.data.source?.kind === RESET_SOURCE_KIND;
+  if (event.type === 'developer/message') return event.data.message?.source?.kind === RESET_SOURCE_KIND;
+  return false;
+}
+
+/** Whether the event is the empty developer replacement that the model cannot see. */
+export function isInvisibleResetMarker(event) {
+  return event.type === 'developer/message'
+    && event.data.message?.source?.kind === RESET_SOURCE_KIND
+    && Array.isArray(event.data.message.content)
+    && event.data.message.content.length === 0;
 }
 
 /**
@@ -78,8 +89,10 @@ function firstContentIndex(session, nodes) {
  * the claimed user input is not yet on the surface, so the tail is the previous
  * turn's last node, and the cut after it is balanced once that turn closed.
  * `null` when the surface holds no earlier content, or when everything after
- * the system head is already a reset marker, so repeating a reset writes
- * nothing rather than replacing the marker with another copy of itself.
+ * the system head is already an invisible reset marker, so repeating a reset
+ * writes nothing rather than replacing the marker with another copy of itself.
+ * A legacy visible reset marker is not invisible and is therefore replaced
+ * once, cleaning it out of the model view on the next reset.
  *
  * @param session - session whose current surface is inspected.
  * @returns inclusive positional index range with its shadowed seqs, or null.
@@ -90,7 +103,7 @@ export function selectResetSpan(session) {
   const end = nodes.length - 1;
   if (end < start) return null;
   const shadowedSeqs = nodes.slice(start, end + 1);
-  if (shadowedSeqs.every(seq => isResetMarker(eventAt(session, seq)))) return null;
+  if (shadowedSeqs.every(seq => isInvisibleResetMarker(eventAt(session, seq)))) return null;
   const counts = toolCallCounts(session, nodes);
   // The cut after the tail is balanced when no tool call is left open.
   if (counts[end] !== 0) return null;
