@@ -10,7 +10,7 @@ import {
   LEGACY_SELF_PACED_MARKER,
   TITLE_PREFIX,
 } from '../src/parser.js';
-import { AUTONOMOUS_LOOP_CHECK } from '../src/prompts.js';
+import { AUTONOMOUS_LOOP_CHECK, PTC_LOOP_NOTE } from '../src/prompts.js';
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 30));
 
@@ -227,6 +227,8 @@ test('registers Claude-compatible /loop, DSH /loops, and ScheduleWakeup', () => 
     assert.equal(harness.toolDef.host, 'independent');
     assert.doesNotMatch(harness.toolDef.description, /telemetry|collapsed in the user's terminal|tracked as a streak/);
     assert.match(harness.toolDef.description, /tool-call transcript/);
+    assert.match(harness.toolDef.description, /globalThis\.tools\.ScheduleWakeup/);
+    assert.match(harness.toolDef.description, /never declare a top-level variable named `tools`/);
     assert.doesNotMatch(harness.toolDef.parameters.properties.noop.description, /collapsed|streak/);
     assert.equal(harness.toolDef.output.schema.type, 'object');
     assert.deepEqual(Object.keys(harness.toolDef.output.schema.properties), [
@@ -544,6 +546,46 @@ test('ScheduleWakeup for the autonomous sentinel stores the short dynamic tick p
     assert.match(task.prompt, /call `ScheduleWakeup` again/);
     assert.equal(task.prompt.includes(AUTONOMOUS_DYNAMIC_SENTINEL), true);
     assert.equal(task.prompt.includes(AUTONOMOUS_LOOP_CHECK), false);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('PTC sessions get tools-namespace guidance in every dynamic loop prompt', async () => {
+  const harness = createHarness();
+  try {
+    const normal = harness.makeAgent();
+    await runCommand(harness, 'loop', 'check normal mode', normal);
+    assert.equal(harness.followups[0].content[0].text.includes(PTC_LOOP_NOTE), false);
+
+    const ptc = harness.makeAgent();
+    ptc.session.header.agentPreset = 'ptc';
+
+    await runCommand(harness, 'loop', 'check ptc mode', ptc);
+    const first = harness.followups[1].content[0].text;
+    assert.ok(first.includes(PTC_LOOP_NOTE));
+    assert.match(first, /const tools = globalThis\.tools;/);
+    assert.match(first, /globalThis\.tools\.ScheduleWakeup/);
+
+    const wake = await runTool(harness, {
+      delaySeconds: 270,
+      reason: 'keep the PTC loop alive',
+      prompt: '/loop check ptc mode',
+      noop: false,
+    }, ptc);
+    assert.equal(typeof wake.scheduledFor, 'number');
+    const scheduled = [...harness.tasks.values()].find(task => task.kind === 'after');
+    assert.ok(scheduled.prompt.includes(PTC_LOOP_NOTE));
+
+    await runCommand(harness, 'loop', '', ptc);
+    assert.ok(harness.followups[2].content[0].text.includes(PTC_LOOP_NOTE));
+    await runTool(harness, {
+      delaySeconds: 1200,
+      reason: 'continue the autonomous PTC loop',
+      prompt: AUTONOMOUS_DYNAMIC_SENTINEL,
+      noop: true,
+    }, ptc);
+    assert.ok(scheduled.prompt.includes(PTC_LOOP_NOTE));
   } finally {
     harness.dispose();
   }

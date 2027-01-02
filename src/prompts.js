@@ -31,6 +31,8 @@ export const SCHEDULE_WAKEUP_DESCRIPTION = [
   "",
   "Pass the same `/loop` prompt back via `prompt` each turn so the next firing repeats the task. For an autonomous `/loop` (no user prompt), pass the literal sentinel `<<autonomous-loop-dynamic>>` as `prompt` instead — at fire time the runtime turns it into the short autonomous or loop.md tick prompt that continues the instructions already in this conversation. (Claude Code also has a `<<autonomous-loop>>` sentinel for cron-based autonomous loops; DSH's cron loops do not use ScheduleWakeup, so pass the `-dynamic` variant here.) To end the loop, call this tool with `stop: true` (omit every other field) — the loop ends immediately and no further wakeups fire.",
   "",
+  "In a PTC (`run_code`) session, call this from inside the program as `await globalThis.tools.ScheduleWakeup(...)`; bare `ScheduleWakeup` is not a global there. PTC retains top-level bindings across programs: never declare a top-level variable named `tools`, or it shadows the SDK namespace and every `tools.*` call fails with `is not a function`. If that already happened, run `const tools = globalThis.tools;` in one program to restore the binding.",
+  "",
   "Set `noop: true` if nothing changed — you checked and there's nothing to report (\"no change\", \"still waiting\", \"quiet hold\"). Set `noop: false` if something happened worth keeping — you edited a file, posted a message, advanced state, or surfaced a finding. Omit `noop` when stopping (`stop: true`).",
   "",
   "#### Picking delaySeconds",
@@ -63,7 +65,16 @@ export const SCHEDULE_WAKEUP_PARAMETERS = Object.freeze({
 
 export const AUTONOMOUS_DYNAMIC_SENTINEL = "<<autonomous-loop-dynamic>>";
 
-export function renderAutonomousDynamicInitial() {
+/** PTC (`run_code`) sessions expose tools inside programs under `globalThis.tools`. */
+export const PTC_LOOP_NOTE = [
+  "## PTC (`run_code`) session",
+  "",
+  "This session exposes only `run_code` directly. Inside a program, call loop tools through `globalThis.tools` — for example `await globalThis.tools.ScheduleWakeup({...})`; bare `ScheduleWakeup` is not a global.",
+  "",
+  "PTC retains top-level bindings from earlier programs and copies them into later ones. Never declare a top-level variable named `tools` (or `inspect`): it shadows the SDK namespace and makes every `tools.*` call fail with `is not a function`. If that already happened, run `const tools = globalThis.tools;` in one program to restore the binding, then call `await tools.ScheduleWakeup({...})`.",
+].join("\n");
+
+export function renderAutonomousDynamicInitial(ptc = false) {
   return [
     "# /loop — autonomous default with dynamic pacing",
     "",
@@ -81,6 +92,7 @@ export function renderAutonomousDynamicInitial() {
     "4. **If woken by a scheduled reminder** rather than this prompt: handle the tick, then make the same decision. If the loop should continue, call `ScheduleWakeup` again with `prompt` set to `<<autonomous-loop-dynamic>>`, `noop`, and a delay picked from what you observed; then write the same brief update as visible text. If the work is finished, stop instead.",
     "5. **To stop the loop** — the task is complete, further iterations can't make progress, or the user asked you to stop — call `ScheduleWakeup` with `stop: true` (no other fields). Then write the loop's outcome for the user as ordinary visible response text — a stopped loop has no next tick to surface it. Stopping is the loop's normal ending — the user can restart it anytime with `/loop`.",
     "",
+    ...(ptc ? [PTC_LOOP_NOTE, ""] : []),
     "## Autonomous-loop instructions (for the immediate execution and every fire)",
     "",
     AUTONOMOUS_LOOP_CHECK,
@@ -91,7 +103,7 @@ export function renderAutonomousFixedTick() {
   return "# /loop tick — autonomous default\n\nRun the autonomous check using the loop instructions established earlier in this conversation. If you cannot find them, treat this as a no-op tick. The recurring cron will fire the next tick automatically — do not call `ScheduleWakeup`.";
 }
 
-export function renderDynamicLoopPrompt(taskPrompt, originalLoopInput) {
+export function renderDynamicLoopPrompt(taskPrompt, originalLoopInput, ptc = false) {
   const normalizedInput = originalLoopInput.trim();
   return [
     "# /loop — dynamic mode (no interval)",
@@ -108,13 +120,14 @@ export function renderDynamicLoopPrompt(taskPrompt, originalLoopInput) {
     "4. **If you were woken by a scheduled reminder** rather than this prompt: handle the task, then make the same decision. If the loop should continue, call `ScheduleWakeup` again with the same `prompt` and the delay you chose, then write the same brief update as visible text. If the task is finished, stop instead.",
     "5. **To stop the loop** — the task is complete, further iterations can't make progress, or the user asked you to stop — call `ScheduleWakeup` with `stop: true` (no other fields). Then write the loop's outcome for the user as ordinary visible response text — a stopped loop has no next tick to surface it. Stopping is the loop's normal ending — the user can restart it anytime with `/loop`.",
     "",
+    ...(ptc ? [PTC_LOOP_NOTE, ""] : []),
     "## Task (run this now)",
     "",
     taskPrompt,
   ].join("\n");
 }
 
-export function renderLoopMdDynamicInitial(loopMdText, source) {
+export function renderLoopMdDynamicInitial(loopMdText, source, ptc = false) {
   return [
     "# /loop — loop.md tasks with dynamic pacing",
     "",
@@ -132,13 +145,14 @@ export function renderLoopMdDynamicInitial(loopMdText, source) {
     "4. **If woken by a scheduled reminder** rather than this prompt: read the current loop.md / tick reminder, handle the tick, then make the same decision. If the loop should continue, call `ScheduleWakeup` again with the same sentinel `prompt`, `noop`, and delay; otherwise stop.",
     "5. **To stop the loop** — the tasks are complete, further iterations can't make progress, or the user asked you to stop — call `ScheduleWakeup` with `stop: true` (no other fields). Then write the outcome as ordinary visible response text.",
     "",
+    ...(ptc ? [PTC_LOOP_NOTE, ""] : []),
     `## Loop tasks (from ${source})`,
     "",
     loopMdText,
   ].join("\n");
 }
 
-export function renderAutonomousDynamicTick(loopMd) {
+export function renderAutonomousDynamicTick(loopMd, ptc = false) {
   if (loopMd !== null) {
     return [
       "# /loop tick — loop.md tasks (dynamic pacing)",
@@ -146,6 +160,7 @@ export function renderAutonomousDynamicTick(loopMd) {
       `At the start of this tick, re-read the current loop.md at \`${loopMd.source}\` (or the current project's \`.claude/loop.md\` if it exists) and work its tasks. This makes edits to loop.md take effect on this iteration. If the file is now missing or empty, fall back to the autonomous check using the loop instructions established earlier in this conversation; if you cannot find those either, treat this as a no-op tick.`,
       "",
       `You scheduled this tick via the ScheduleWakeup tool (not a recurring cron). To keep the loop alive and pick up the latest loop.md on the next tick, call \`ScheduleWakeup\` again with \`delaySeconds\` (idle ticks default to 1200–1800s; read the tool description for cache-aware guidance), \`reason\`, \`prompt: "${AUTONOMOUS_DYNAMIC_SENTINEL}"\`, and \`noop\`. If the work is finished or further iterations cannot make progress, call \`ScheduleWakeup\` with \`stop: true\` instead.`,
+      ...(ptc ? ["", PTC_LOOP_NOTE] : []),
     ].join("\n");
   }
   return [
@@ -156,6 +171,7 @@ export function renderAutonomousDynamicTick(loopMd) {
     "Run the autonomous check using the loop instructions established earlier in this conversation. If you cannot find them, treat this as a no-op tick.",
     "",
     `You scheduled this tick via the ScheduleWakeup tool (not a recurring cron). To keep the loop alive — and to pick up loop.md if it is recreated — call \`ScheduleWakeup\` again with \`delaySeconds\` (idle ticks default to 1200–1800s; read the tool description for cache-aware guidance), \`reason\`, \`prompt: "${AUTONOMOUS_DYNAMIC_SENTINEL}"\`, and \`noop\`. If the work is finished, call \`ScheduleWakeup\` with \`stop: true\` instead.`,
+    ...(ptc ? ["", PTC_LOOP_NOTE] : []),
   ].join("\n");
 }
 

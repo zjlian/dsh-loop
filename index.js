@@ -98,6 +98,20 @@ function sessionCwd(ctx, agent) {
   return agent.session.header?.cwd;
 }
 
+/**
+ * PTC sessions expose `run_code` as the only direct tool; their programs call
+ * the rest through the SDK `tools` namespace. The preset id is the durable
+ * signal, with the direct tool root as a fallback for custom PTC presets.
+ */
+function isPtcSession(ctx, agent) {
+  if (agent?.session?.header?.agentPreset === 'ptc') return true;
+  try {
+    return ctx.tools?.get?.('run_code') !== undefined && ctx.tools?.get?.('ScheduleWakeup') === undefined;
+  } catch {
+    return false;
+  }
+}
+
 function modeDescription(task) {
   if (task.kind === 'cron') return `fixed · cron ${task.expression}`;
   if (task.kind === 'every') return `fixed · every ${formatDuration(task.everySeconds)}`;
@@ -317,14 +331,15 @@ async function createFixedLoop(ctx, invocation, parsed, agent) {
 
 async function createDynamicLoop(ctx, invocation, parsed, agent) {
   const requestedPrompt = parsed.prompt.trim();
+  const ptc = isPtcSession(ctx, agent);
   let firstPrompt;
   if (requestedPrompt.length === 0) {
     const resolved = await resolveDefaultPrompt({ cwd: sessionCwd(ctx, agent) });
     firstPrompt = resolved.file !== undefined
-      ? renderLoopMdDynamicInitial(resolved.text, resolved.source)
-      : renderAutonomousDynamicInitial();
+      ? renderLoopMdDynamicInitial(resolved.text, resolved.source, ptc)
+      : renderAutonomousDynamicInitial(ptc);
   } else {
-    firstPrompt = renderDynamicLoopPrompt(requestedPrompt, `/loop ${parsed.originalInput}`.trim());
+    firstPrompt = renderDynamicLoopPrompt(requestedPrompt, `/loop ${parsed.originalInput}`.trim(), ptc);
   }
 
   await deliverNow(agent, firstPrompt);
@@ -503,14 +518,14 @@ async function executeLoopsCommand(ctx, invocation) {
   }
 }
 
-async function renderWakeupTask(promptArg, agent, cwd) {
+async function renderWakeupTask(promptArg, agent, cwd, ptc) {
   const raw = promptArg.trim();
   if (raw === '' || raw === AUTONOMOUS_DYNAMIC_SENTINEL || raw.startsWith('<<autonomous-loop')) {
     const loopMd = await resolveDefaultPrompt({ cwd });
     const custom = loopMd.file !== undefined ? loopMd : null;
     return {
       title: loopTitle(renderDefaultLoopTitle(custom)),
-      prompt: renderAutonomousDynamicTick(custom),
+      prompt: renderAutonomousDynamicTick(custom, ptc),
     };
   }
 
@@ -524,20 +539,20 @@ async function renderWakeupTask(promptArg, agent, cwd) {
     if (taskPrompt.length > 0) {
       return {
         title: loopTitle(taskPrompt),
-        prompt: renderDynamicLoopPrompt(taskPrompt, raw),
+        prompt: renderDynamicLoopPrompt(taskPrompt, raw, ptc),
       };
     }
     const loopMd = await resolveDefaultPrompt({ cwd });
     const custom = loopMd.file !== undefined ? loopMd : null;
     return {
       title: loopTitle(renderDefaultLoopTitle(custom)),
-      prompt: renderAutonomousDynamicTick(custom),
+      prompt: renderAutonomousDynamicTick(custom, ptc),
     };
   }
 
   return {
     title: loopTitle(raw),
-    prompt: renderDynamicLoopPrompt(raw, `/loop ${raw}`),
+    prompt: renderDynamicLoopPrompt(raw, `/loop ${raw}`, ptc),
   };
 }
 
@@ -579,7 +594,7 @@ async function wakeLoop(ctx, rawArgs, exec) {
   if (typeof args.noop !== 'boolean') throw new LoopInputError('noop must be true or false unless stop is true.');
 
   const { delaySeconds, wasClamped } = clampWakeupDelay(delayInput);
-  const next = await renderWakeupTask(promptArg, agent, sessionCwd(ctx, agent));
+  const next = await renderWakeupTask(promptArg, agent, sessionCwd(ctx, agent), isPtcSession(ctx, agent));
   const timing = { kind: 'after', after_seconds: delaySeconds };
 
   let entry;

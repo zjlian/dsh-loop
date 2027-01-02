@@ -57,6 +57,12 @@
 
 动态提示词要求模型：有明确后续就调用 `ScheduleWakeup`，空闲时默认 1200–1800 秒，活跃等待可用更短延迟；任务完成/无法推进/用户要求时 `stop: true`。这正是“PR 安静一个晚上”场景下应继续以长间隔巡检、而不是把“本轮没有新 PR”当成完成的行为。是否停止仍由模型决定，工具不强制把动态循环变成永久守护。
 
+### PTC（`run_code`）会话的 `tools` 遮蔽
+
+当会话使用 `ptc` preset 时，模型直接看到的只有 `run_code`，其余工具通过程序里的 `tools` 命名空间调用（如 `await tools.ScheduleWakeup(...)`）。DSH 的 PTC REPL 会保留每个程序的顶层变量并复制到后续程序；如果某个程序顶层声明了同名变量，例如 `const tools = run('git ls-files tools/')`，裸 `tools` 就会被这个字符串/数组遮蔽，后续 `tools.pwsh`、`tools.ScheduleWakeup` 都会报 `is not a function`。这不是工具被卸载：真正的 SDK 命名空间仍在 `globalThis.tools`，裸 `ScheduleWakeup` 也从来不是全局函数。
+
+恢复方法：在一个新的 `run_code` 程序顶层执行 `const tools = globalThis.tools;`，把 `tools` 重新绑定到 SDK 命名空间；或者直接用 `globalThis.tools.ScheduleWakeup(...)`。此后不要再把 `tools` 用作顶层变量名。本插件的动态循环提示词和 `ScheduleWakeup` 工具描述已包含这一提醒。
+
 ## 默认提示词与 `loop.md`
 
 未提供 prompt 时，按 Claude Code 顺序查找第一个非空文件：
@@ -165,7 +171,7 @@ npm run build   # 重新生成 client.js（改 src/client/*.js 后需要）
 npm test
 ```
 
-测试覆盖 Claude 解析与 cron 取整、`loop.md` 查找与截断及动态工作目录、固定立即执行/tick 提示、首次投递失败或 `schedule.run` 返回 `schedule_execution_pending`/`schedule_not_found` 时保留完整提示词、动态初始提示、`ScheduleWakeup` 创建/复用/夹取/停止/校验、子代理会话拦截、`/loops` 管理、旧任务迁移、30 天过期和 `schedule/changed` 续期监听，以及上下文组件的预算解析、`/context` 命令、表面区间选择（工具调用配对平衡、保留未读工具结果与尾部 checkpoint、读取 `readEvents` 快照）、`agent/pre-step` 集成（重置多区间、预算压缩器解析与未触发/缺失降级）、模型不可见的空 developer 重置替换（保留系统提示更新）与幂等、旧可见标记的清理、按下一次请求预测成本并带切换后模型 header 触发预算、从 preset 组解析压缩器、owner-only 路由与 JSON content-type、会话删除后的设置清理、storage domain 卸载等待和遗留 domain 自愈。另有测试校验 `client.js` 与客户端片段的新鲜度。
+测试覆盖 Claude 解析与 cron 取整、`loop.md` 查找与截断及动态工作目录、固定立即执行/tick 提示、首次投递失败或 `schedule.run` 返回 `schedule_execution_pending`/`schedule_not_found` 时保留完整提示词、动态初始提示、PTC 会话的 `tools` 遮蔽提醒、`ScheduleWakeup` 创建/复用/夹取/停止/校验、子代理会话拦截、`/loops` 管理、旧任务迁移、30 天过期和 `schedule/changed` 续期监听，以及上下文组件的预算解析、`/context` 命令、表面区间选择（工具调用配对平衡、保留未读工具结果与尾部 checkpoint、读取 `readEvents` 快照）、`agent/pre-step` 集成（重置多区间、预算压缩器解析与未触发/缺失降级）、模型不可见的空 developer 重置替换（保留系统提示更新）与幂等、旧可见标记的清理、按下一次请求预测成本并带切换后模型 header 触发预算、从 preset 组解析压缩器、owner-only 路由与 JSON content-type、会话删除后的设置清理、storage domain 卸载等待和遗留 domain 自愈。另有测试校验 `client.js` 与客户端片段的新鲜度。
 
 浏览器半边是纯 JS 片段（`src/client/*.js`）由 `scripts/build-client.mjs` 拼成 Module Loader 格式的 `client.js`，不依赖打包器；React 从页面的模块表取得。
 
